@@ -1,10 +1,11 @@
-"""#326/#328: a Session's equal payloads are one object, compared once, held no longer than it."""
+"""A Session's equal payloads are one object, held no longer than it; a duplicate is never held."""
 
 from __future__ import annotations
 
 import gc
 import json
 import sys
+import threading
 from collections import OrderedDict
 from typing import Any, cast
 
@@ -16,50 +17,27 @@ from graphed import Session
 from graphed.awkward import AwkwardBackend, from_awkward, gak
 from graphed.preserve.externals import _helpers
 from graphed.preserve.externals._helpers import _payload_bytes
+from graphed.preserve.externals.correctionlib_external import (
+    _correctionlib_content_hash_impl,
+    correctionlib_content_hash,
+)
 
 _SF = {"name": "sf", "inputs": [{"name": "x", "type": "real"}]}
 CSET = json.dumps({"schema_version": 2, "corrections": [_SF]}).encode()
 
 
 class _Counting(OrderedDict[Any, Any]):
-    """Counts lookups whose key equals a held key without being the same object."""
+    """Counts membership checks whose key equals a held key that carries another payload object."""
 
     content_compares = 0
-    inside = False  # setdefault looks the key up again through the overrides below
 
     def _note(self, key: Any) -> None:
-        if self.inside:
-            return
-        bare = key[1] if isinstance(key, tuple) else key
-        held = [k[1] if isinstance(k, tuple) else k for k in list(self.keys()) if k == key]
-        if any(h is not bare for h in held):
+        if any(k == key and k[1] is not key[1] for k in list(self.keys())):
             self.content_compares += 1
-
-    def setdefault(self, key: Any, default: Any = None) -> Any:
-        self._note(key)
-        self.inside = True
-        try:
-            return super().setdefault(key, default)
-        finally:
-            self.inside = False
 
     def __contains__(self, key: object) -> bool:
         self._note(key)
         return super().__contains__(key)
-
-    def __getitem__(self, key: Any) -> Any:
-        self._note(key)
-        return super().__getitem__(key)
-
-    def move_to_end(self, key: Any, last: bool = True) -> None:
-        self._note(key)
-        super().move_to_end(key, last)
-
-
-def _session() -> tuple[Session, _Counting]:
-    s = Session(AwkwardBackend())
-    s._payloads = counting = _Counting()
-    return s, counting
 
 
 def _copy(data: bytes) -> bytes:
@@ -68,48 +46,40 @@ def _copy(data: bytes) -> bytes:
     return duplicate
 
 
-def test_a_duplicate_object_is_compared_once() -> None:
-    s, canon = _session()
+def test_a_duplicate_gives_the_canonical_object_and_is_not_kept() -> None:
+    s = Session(AwkwardBackend())
     first = b"payload-" * 1000
     duplicate = _copy(first)
+    baseline = sys.getrefcount(duplicate)
     assert _payload_bytes(first, s) is first
-    for _ in range(10):
+    for _ in range(3):
         assert _payload_bytes(duplicate, s) is first
-    assert canon.content_compares == 1
+        assert _payload_bytes(cast("bytes", bytearray(first)), s) is first
+    gc.collect()
+    assert sys.getrefcount(duplicate) == baseline
 
 
 def test_recording_a_duplicate_hashes_by_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     memo = _Counting()
     monkeypatch.setattr(_helpers, "_HASH_MEMO", memo)
-    s, canon = _session()
+    s = Session(AwkwardBackend())
     x = from_awkward("e", ak.zip({"x": np.array([0.5, 2.0])}, depth_limit=1), session=s).x
     gak.apply_correction(CSET, "sf", x=x)
     duplicate = _copy(CSET)
     for k in range(5):
         gak.apply_correction(duplicate, "sf", x=x + k)
     assert memo.content_compares == 0
-    assert canon.content_compares == 1
 
 
-def test_a_bytearray_is_canonical_but_not_kept_by_id() -> None:
+def test_the_table_dies_with_its_session() -> None:
     s = Session(AwkwardBackend())
-    first = b"raw" * 100
+    first = _copy(b"set" * 100)  # a folded constant is immortal on free-threaded builds
+    baseline = sys.getrefcount(first)
     _payload_bytes(first, s)
-    for _ in range(3):
-        assert _payload_bytes(cast("bytes", bytearray(first)), s) is first
-    assert s._payload_ids == {}
-
-
-def test_the_tables_die_with_their_session() -> None:
-    s = Session(AwkwardBackend())
-    _payload_bytes(b"set" * 100, s)
-    duplicate = _copy(b"set" * 100)
-    baseline = sys.getrefcount(duplicate)
-    _payload_bytes(duplicate, s)
-    assert sys.getrefcount(duplicate) > baseline
+    assert sys.getrefcount(first) > baseline
     del s
     gc.collect()
-    assert sys.getrefcount(duplicate) == baseline
+    assert sys.getrefcount(first) == baseline
 
 
 def test_sessions_do_not_share_payload_objects() -> None:
@@ -119,10 +89,65 @@ def test_sessions_do_not_share_payload_objects() -> None:
     assert _payload_bytes(other, b) is other
 
 
-def test_the_duplicates_a_session_keeps_are_bounded() -> None:
+def _recorded(payload: Any) -> Session:
     s = Session(AwkwardBackend())
-    for i in range(_helpers._PAYLOAD_IDS_CAP + 5):
-        first = f"p{i}".encode() * 50
-        _payload_bytes(first, s)
-        _payload_bytes(_copy(first), s)
-    assert len(s._payload_ids) == _helpers._PAYLOAD_IDS_CAP
+    x = from_awkward("e", ak.zip({"x": np.array([0.5, 2.0])}, depth_limit=1), session=s).x
+    gak.apply_correction(payload, "sf", x=x)
+    return s
+
+
+def test_a_dead_sessions_payload_leaves_the_hash_memo() -> None:
+    payload = _copy(CSET)
+    baseline = sys.getrefcount(payload)
+    s = _recorded(payload)
+    assert any(key[1] is payload for key in _helpers._HASH_MEMO)
+    del s
+    gc.collect()
+    assert not any(key[1] is payload for key in _helpers._HASH_MEMO)
+    assert sys.getrefcount(payload) == baseline
+
+
+def test_a_dead_sessions_payload_file_leaves_the_read_cache(tmp_path: Any) -> None:
+    path = tmp_path / "sf.json"
+    path.write_bytes(CSET)
+    gc.collect()  # an earlier test's dead Session must not clear the cache mid-test
+    _helpers._read_payload.cache_clear()
+    s = _recorded(str(path))
+    assert _helpers._read_payload.cache_info().currsize == 1
+    del s
+    gc.collect()
+    assert _helpers._read_payload.cache_info().currsize == 0
+
+
+def test_a_live_session_hashes_its_equal_payload_after_another_dies() -> None:
+    first, second = _copy(CSET), _copy(CSET)
+    dying, live = _recorded(first), _recorded(second)
+    del dying
+    gc.collect()
+    assert not any(key[1] == CSET for key in _helpers._HASH_MEMO)
+    assert correctionlib_content_hash(second) == _correctionlib_content_hash_impl(CSET)
+    assert any(key[1] is second for key in _helpers._HASH_MEMO)
+    assert live._payloads[CSET] is second
+
+
+def test_a_session_collected_under_the_memo_lock_is_purged_by_the_holder() -> None:
+    payload = _copy(CSET)
+    gc.disable()
+    try:
+        cycle: list[Any] = [_recorded(payload)]
+        cycle.append(cycle)  # only a collection frees the Session
+        del cycle
+
+        def collect() -> None:
+            with _helpers._HASH_MEMO_LOCK:
+                gc.collect()
+
+        t = threading.Thread(target=collect, daemon=True)
+        t.start()
+        t.join(10)
+    finally:
+        gc.enable()
+    assert not t.is_alive()
+    assert any(key[1] is payload for key in _helpers._HASH_MEMO)
+    _helpers.memoized_model_hash("probe", b"other", lambda p: "v")
+    assert not any(key[1] is payload for key in _helpers._HASH_MEMO)

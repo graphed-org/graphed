@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -26,9 +27,6 @@ def _read_payload(path: str, mtime_ns: int, size: int) -> bytes:
     return Path(path).read_bytes()
 
 
-_PAYLOAD_IDS_CAP = 64  # duplicates a Session keeps alive only to skip their content compare
-
-
 def _payload_bytes(
     payload: bytes | bytearray | memoryview | str | os.PathLike[str], session: Session | None
 ) -> bytes:
@@ -36,27 +34,38 @@ def _payload_bytes(
 
     Without a session (a call that refuses for want of an Array input) the bytes are returned.
     """
-    fresh = False  # a bytearray's copy is never passed again, so it is not worth keeping by id
     if isinstance(payload, (bytes, bytearray, memoryview)):  # Booster.save_raw is a bytearray
         data = bytes(payload)
-        fresh = data is not payload
     else:
         stat = os.stat(payload)
         data = _read_payload(os.path.abspath(payload), stat.st_mtime_ns, stat.st_size)
     if session is None:
         return data
-    hash(data)  # bytes cache it: the full scan stays outside the Session's lock
+    hash(data)  # bytes cache it: the hash scan stays outside the Session's lock
     with session._lock:
-        seen = session._payload_ids.get(id(data))
-        if seen is not None:
-            session._payload_ids.move_to_end(id(data))
-            return seen[1]
-        canon = session._payloads.setdefault(data, data)
-        if canon is not data and not fresh:
-            session._payload_ids[id(data)] = (data, canon)
-            if len(session._payload_ids) > _PAYLOAD_IDS_CAP:
-                session._payload_ids.popitem(last=False)
-        return canon
+        if not session._payloads:
+            weakref.finalize(session, _forget, session._payloads).atexit = False
+        return session._payloads.setdefault(data, data)
+
+
+def _forget(payloads: dict[bytes, bytes]) -> None:
+    """Drop what the process-wide caches hold of a dead Session's payloads."""
+    _FORGOTTEN.append(payloads)
+    # a collection can finalize a Session on the thread that holds the memo lock: the holder purges
+    if _HASH_MEMO_LOCK.acquire(blocking=False):
+        try:
+            _purge_forgotten()
+        finally:
+            _HASH_MEMO_LOCK.release()
+    _read_payload.cache_clear()
+
+
+def _purge_forgotten() -> None:
+    """Drop the memo entries of the payloads `_forget` queued; the caller holds the memo lock."""
+    while _FORGOTTEN:
+        payloads = _FORGOTTEN.pop()
+        for key in [k for k in _HASH_MEMO if k[1] in payloads]:
+            del _HASH_MEMO[key]
 
 
 def json_bytes(payload: bytes) -> bytes:
@@ -312,12 +321,14 @@ def ml_matrix(entry: TemplateEntry, inputs: list[Any]) -> Any:
 _HASH_MEMO: OrderedDict[tuple[str, bytes], Any] = OrderedDict()
 _HASH_MEMO_CAP = 64  # also bounds the payloads the keys keep alive
 _HASH_MEMO_LOCK = threading.Lock()
+_FORGOTTEN: list[dict[bytes, bytes]] = []
 _T = TypeVar("_T")
 
 
 def memoized_model_hash(domain: str, payload: bytes, compute: Callable[[bytes], _T]) -> _T:
     key = (domain, bytes(payload))
     with _HASH_MEMO_LOCK:  # get + move_to_end must not interleave with another thread's eviction
+        _purge_forgotten()
         if key in _HASH_MEMO:
             _HASH_MEMO.move_to_end(key)
             cached: _T = _HASH_MEMO[key]
