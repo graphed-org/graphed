@@ -20,6 +20,7 @@ import importlib
 import operator
 import os
 import types
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Generic, TypeVar, cast
@@ -72,10 +73,14 @@ from .varied import refuse_container
 from .write import (
     PartitionedSource,
     PartWrite,
+    commit_part,
     declared_columns,
     join_part,
     prepare_part,
+    refuse_directory_part,
+    remove_staging,
     sources_read,
+    staging_dir,
     steps_for,
 )
 
@@ -250,21 +255,31 @@ class _PartitionReduce(Generic[V]):
             chunk = self.reader.read_partition(partition, self.columns, resources)
             backend = resolve_backend(self.backend_factory)
             if self.store is None:
-                # evaluate inlined: the default path keeps its pre-capture frame count
-                with self.floating_point():
-                    values = evaluate_ir(
-                        self.ir,
-                        backend,
-                        {self.source_name: chunk},
-                        externals=dict(self.externals),
-                        on_failure=self._attribute(self._label(partition, chunk)),
-                        chunked=True,
-                        partition=self._partition(partition),
-                    )
-                result = _adopted(
-                    backend,
-                    self.reduce(self._write(values, partition) if self.writes else values),
-                )
+                parts, staging = self._staged(partition)
+                # before the trap: codecs run under numpy's own state
+                sinks = self._sinks(parts)
+                try:
+                    # evaluate inlined: the default path keeps its pre-capture frame count
+                    with self.floating_point():
+                        values = evaluate_ir(
+                            self.ir,
+                            backend,
+                            {self.source_name: chunk},
+                            externals=dict(self.externals),
+                            on_failure=self._attribute(self._label(partition, chunk)),
+                            chunked=True,
+                            partition=self._partition(partition),
+                            sinks=sinks,
+                            kept=self.n_values,
+                        )
+                    paths = [final for _, final, _ in parts]
+                    result = _adopted(backend, self.reduce([*values, *paths]))
+                    # a part takes its final name only once the whole task has succeeded
+                    for staged, final, options in parts:
+                        commit_part(staged, final, **options)
+                finally:
+                    for directory, options in staging.items():
+                        remove_staging(directory, **options)
             else:
                 result = self._captured(chunk, partition, backend)
         return cast("V", carrying(result, caught, self._label(partition, chunk)))
@@ -272,6 +287,10 @@ class _PartitionReduce(Generic[V]):
     def floating_point(self) -> contextlib.AbstractContextManager[object]:
         """Return what a task evaluates under: numpy's own state, unless it raises."""
         return contextlib.nullcontext()
+
+    def untrapped(self) -> Callable[[], contextlib.AbstractContextManager[object]]:
+        """Return what restores, inside :meth:`floating_point`, the state outside it."""
+        return contextlib.nullcontext
 
     def _captured(self, chunk: object, partition: Partition, backend: Any) -> V:
         import cloudpickle
@@ -328,19 +347,34 @@ class _PartitionReduce(Generic[V]):
             join_part(destination, name(partition)) for _, destination, name, *_ in self.writes
         ]
 
-    def _write(self, values: list[object], partition: Partition) -> list[object]:
-        paths = self.part_paths(partition)
-        for (codec, _, _, slot, kv, *storage_options), path in zip(
-            self.writes, paths, strict=True
+    def _staged(
+        self, partition: Partition
+    ) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+        """Each part's ``(staged path, final path, options)``, and this attempt's staging dirs.
+
+        A part keeps its final name there, so its bytes do not change when it is moved.
+        """
+        attempt = uuid.uuid4().hex
+        parts, directories = [], {}
+        for _, destination, name, _, _, *options in self.writes:
+            directory, named = staging_dir(destination, attempt), name(partition)
+            opts: dict[str, Any] = dict(*options)
+            parts.append((join_part(directory, named), join_part(destination, named), opts))
+            directories[directory] = opts
+        return parts, directories
+
+    def _sinks(
+        self, parts: list[tuple[str, str, dict[str, Any]]]
+    ) -> list[tuple[list[int], Callable[[list[object]], None]]]:
+        """Each write as a sink of the evaluation: its part is written once its values are."""
+        sinks: list[tuple[list[int], Callable[[list[object]], None]]] = []
+        untrapped = self.untrapped()
+        for (codec, _, _, slot, kv, *_), (path, _, options) in zip(
+            self.writes, parts, strict=True
         ):
-            prepare_part(path, **dict(*storage_options))
-            meta = (
-                None
-                if kv is None
-                else {k: v if isinstance(v, str) else str(values[v]) for k, v in kv}
-            )
-            codec(values[slot], path, meta)
-        return [*values[: self.n_values], *paths]
+            sink = _PartSink(codec, path, kv, options, untrapped)
+            sinks.append(([slot, *sink.metadata_slots()], sink))
+        return sinks
 
     def evaluate(self, chunk: object, partition: Partition) -> list[object]:
         """Evaluate the IR on ``chunk`` as a task does, its failures attributed alike."""
@@ -1058,6 +1092,34 @@ def _refuse_shared_parts(runs: Iterable[tuple[object, Partition]]) -> None:
 
 
 @dataclass(frozen=True)
+class _PartSink:
+    """Writes one part from its array's value followed by its metadata Arrays' values."""
+
+    codec: _Codec
+    path: str
+    kv: _Kv
+    storage_options: dict[str, Any]
+    #: the codec runs as a task's writes always have, outside its floating-point trap
+    untrapped: Callable[[], contextlib.AbstractContextManager[object]]
+
+    def metadata_slots(self) -> list[int]:
+        return [v for _, v in self.kv or () if not isinstance(v, str)]
+
+    def __call__(self, got: list[object]) -> None:
+        value, *metadata = got
+        computed = iter(metadata)
+        with self.untrapped():
+            meta = (
+                None
+                if self.kv is None
+                else {k: v if isinstance(v, str) else str(next(computed)) for k, v in self.kv}
+            )
+            prepare_part(self.path, **self.storage_options)
+            self.codec(value, self.path, meta)
+        refuse_directory_part(self.path, **self.storage_options)
+
+
+@dataclass(frozen=True)
 class _Collated:
     """A collated plan's process.
 
@@ -1141,6 +1203,11 @@ class _RaisingReduce(_PartitionReduce[V]):
 
         # not underflow: rounding to zero is ordinary, and gives no inf or NaN
         return np.errstate(divide="raise", over="raise", invalid="raise")
+
+    def untrapped(self) -> Callable[[], contextlib.AbstractContextManager[object]]:
+        import numpy as np
+
+        return functools.partial(np.errstate, **np.geterr())
 
     def _keyed_as(self) -> _PartitionReduce[V]:
         return _PartitionReduce(**vars(self))

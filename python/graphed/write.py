@@ -12,7 +12,9 @@ codec and naming suffix.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
 import warnings
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
@@ -72,6 +74,15 @@ class PartWrite:
     there is THIS part's partial; any other value is ``str()``-ed once at build. ``kv`` is
     ``None`` exactly when ``metadata`` is. ``storage_options`` go to the fsspec filesystem the
     part's directory is created on; the codec opens its own.
+
+    A task writes each part as soon as its values are computed, under its final name in a hidden
+    ``.graphed-staging-<attempt>`` directory of ``destination``, and moves every part to its final
+    path once the task has succeeded, so a failed task leaves no part under a final name and a
+    failing attempt never touches another attempt's parts. The move is a rename where the
+    filesystem has one and a copy then a delete where it does not (an object store). If one move
+    fails, the parts moved before it keep their final names; a retry writes the same names. A
+    worker killed outright can leave a ``.graphed-staging-*`` directory behind, safe to delete
+    when no task writes there. A part is one file: a codec that writes a directory fails its task.
     """
 
     array: Array
@@ -208,6 +219,48 @@ def prepare_part(path: str, **storage_options: Any) -> tuple[Any, str]:
     else:
         fs.makedirs(where.rsplit("/", 1)[0], exist_ok=True)
     return fs, where
+
+
+def staging_dir(destination: str, attempt: str) -> str:
+    """Return the hidden directory under ``destination`` that task attempt ``attempt`` writes into.
+
+    Beside the final parts, so a move stays on one filesystem; hidden, so dataset readers skip it.
+    """
+    return join_part(destination, f".graphed-staging-{attempt}")
+
+
+def refuse_directory_part(staged: str, **storage_options: Any) -> None:
+    """Refuse a part its codec wrote as a directory: a part is one file, moved whole."""
+    fs, where = part_fs(staged, **storage_options)
+    if os.path.isdir(where) if fs is None else fs.isdir(where):
+        name = staged.replace(os.sep, "/").split("/.graphed-staging-", 1)[-1].split("/", 1)[-1]
+        raise IsADirectoryError(f"part {name!r} was written as a directory, not one file")
+
+
+def commit_part(staged: str, path: str, **storage_options: Any) -> None:
+    """Move part ``staged`` to its final ``path``, replacing what is there.
+
+    A codec that wrote nothing there (one that only reports, say) leaves nothing to move.
+    """
+    fs, source = part_fs(staged, **storage_options)
+    if not (os.path.lexists(source) if fs is None else fs.exists(source)):
+        return
+    _, where = prepare_part(path, **storage_options)
+    if fs is None:
+        os.replace(source, where)
+    else:
+        fs.mv(source, where)
+
+
+def remove_staging(directory: str, **storage_options: Any) -> None:
+    """Remove a staging directory and whatever an attempt left in it."""
+    fs, where = part_fs(directory, **storage_options)
+    if fs is None:
+        shutil.rmtree(where, ignore_errors=True)
+    else:
+        # as rmtree's ignore_errors: a failed cleanup must not fail or mask the task's outcome
+        with contextlib.suppress(OSError):
+            fs.rm(where, recursive=True)
 
 
 # ---- the partitioned-source protocol (read side of the base) ------------------------------------
