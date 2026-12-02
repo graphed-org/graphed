@@ -6,6 +6,7 @@ import pickle
 import runpy
 import sys
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,14 @@ import awkward as ak
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "frozen" / "awkward" / "m68c"))
-from m68c_services_harness import corrected, serve, two_sources
+from m68c_services_harness import SF_PLUGIN, corrected, serve, two_sources
 
 import graphed
 import graphed.execute
+from graphed.awkward import functions as gak
 from graphed.checkpoint import Store, run_shuffle_resumable
 from graphed.core import DurablePlanV2, OpSpec, Partition, StageSpec, Task
+from graphed.preserve.externals._base import ExternalPlugin, record_external
 from graphed.services import ServiceSpec, bind_services
 
 _USER = """\
@@ -81,6 +84,36 @@ def test_a_rebound_endpoint_reuses_every_block(tmp_path: Path) -> None:
         again = run_shuffle_resumable(bind_services(plan, {"sf": second.url}), store)
     total = sum(len(stage.tasks) for stage in plan.stages)
     assert (done.report.executed, again.report.executed, again.report.skipped) == (total, 0, total)
+
+
+def _payload_plan(plugin: ExternalPlugin, payload: bytes) -> DurablePlanV2:
+    ev, lu = two_sources()
+    x = record_external(ev.session, plugin, payload, [ev.x], params={"service": "sf"})
+    scaled = gak.zip({"run": ev.run, "x": x}, depth_limit=1)
+    return graphed.join_plan(graphed.join(scaled, lu, on=["run"]), steps_per_file=2)
+
+
+@pytest.mark.parametrize("change", ["content hash", "framework"])
+def test_a_service_of_another_payload_reuses_no_block(tmp_path: Path, change: str) -> None:
+    store = Store(tmp_path / "store")
+    other = (
+        (SF_PLUGIN, b"sf-v2")
+        if change == "content hash"
+        else (replace(SF_PLUGIN, framework="sf-2"), b"sf-v1")
+    )
+    with serve() as server:
+        done = run_shuffle_resumable(
+            bind_services(_payload_plan(SF_PLUGIN, b"sf-v1"), {"sf": server.url}), store
+        )
+        same = run_shuffle_resumable(
+            bind_services(_payload_plan(SF_PLUGIN, b"sf-v1"), {"sf": server.url}), store
+        )
+        again = run_shuffle_resumable(
+            bind_services(_payload_plan(*other), {"sf": server.url}), store
+        )
+    total = done.report.executed
+    assert (same.report.executed, same.report.skipped) == (0, total)
+    assert (again.report.executed, again.report.skipped) == (total, 0)
 
 
 class _Unflagged:
