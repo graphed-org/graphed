@@ -164,6 +164,36 @@ impl PyPayloadDescriptor {
     }
 }
 
+/// A stage's fused op-DAG, decoded to executable (name, params) pairs — what lets an executor
+/// evaluate the REDUCED IR directly (one dispatch per fused op, no re-recording). Each member
+/// input is ("input", slot) or ("member", index).
+fn members_to_py<'py>(
+    py: Python<'py>,
+    members: &[node::StageOp],
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut ms = Vec::with_capacity(members.len());
+    for m in members {
+        let (kind, name, params) = parse_op_token(&m.token).ok_or_else(|| {
+            PyValueError::new_err(format!("unparseable stage member token {:?}", m.token))
+        })?;
+        let md = PyDict::new(py);
+        md.set_item("kind", kind)?;
+        md.set_item("name", name)?;
+        md.set_item("params", params_to_py(py, &params)?)?;
+        let refs: Vec<(&str, usize)> = m
+            .inputs
+            .iter()
+            .map(|r| match r {
+                node::StageRef::Input(i) => ("input", *i),
+                node::StageRef::Member(i) => ("member", *i),
+            })
+            .collect();
+        md.set_item("inputs", refs)?;
+        ms.push(md);
+    }
+    Ok(ms)
+}
+
 /// Thread-safe interned graph store (frozen pyclass: interior mutability via a Mutex, safe to
 /// share across threads under the GIL and free-threaded 3.14t).
 #[pyclass(name = "GraphStore", frozen)]
@@ -283,8 +313,10 @@ impl PyGraphStore {
     /// Structured, read-only view of every node in id order (plan M9: `inspect` renders the IR and
     /// `reproduce` interprets it). Each entry is a dict with `id`, `kind`
     /// (source|op|reduction|external|stage), `name`, `params`, `inputs`, `output` (bool), plus a
-    /// `descriptor` dict for external nodes and `n_members` for stage nodes.
-    fn nodes<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    /// `descriptor` dict for external nodes and `n_members` for stage nodes. A stage carries its
+    /// decoded `members` unless `members=False`; `stage_members` then decodes one stage's.
+    #[pyo3(signature = (*, members = true))]
+    fn nodes<'py>(&self, py: Python<'py>, members: bool) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let (nodes, outputs) = self.store.snapshot();
         let mut out = Vec::with_capacity(nodes.len());
         for (id, nk) in nodes.iter().enumerate() {
@@ -326,43 +358,27 @@ impl PyGraphStore {
                     d.set_item("name", "")?;
                     d.set_item("params", params_to_py(py, scheme)?)?;
                 }
-                node::NodeKey::Stage { members, .. } => {
+                node::NodeKey::Stage { members: ops, .. } => {
                     d.set_item("kind", "stage")?;
                     d.set_item("name", "")?;
                     d.set_item("params", PyDict::new(py))?;
-                    d.set_item("n_members", members.len() as u64)?;
-                    // the fused op-DAG, decoded to executable (name, params) pairs — what lets an
-                    // executor evaluate the REDUCED IR directly (one dispatch per fused op, no
-                    // re-recording). Each member input is ("input", slot) or ("member", index).
-                    let mut ms = Vec::with_capacity(members.len());
-                    for m in members {
-                        let (kind, name, params) = parse_op_token(&m.token).ok_or_else(|| {
-                            PyValueError::new_err(format!(
-                                "unparseable stage member token {:?}",
-                                m.token
-                            ))
-                        })?;
-                        let md = PyDict::new(py);
-                        md.set_item("kind", kind)?;
-                        md.set_item("name", name)?;
-                        md.set_item("params", params_to_py(py, &params)?)?;
-                        let refs: Vec<(&str, usize)> = m
-                            .inputs
-                            .iter()
-                            .map(|r| match r {
-                                node::StageRef::Input(i) => ("input", *i),
-                                node::StageRef::Member(i) => ("member", *i),
-                            })
-                            .collect();
-                        md.set_item("inputs", refs)?;
-                        ms.push(md);
+                    d.set_item("n_members", ops.len() as u64)?;
+                    if members {
+                        d.set_item("members", members_to_py(py, ops)?)?;
                     }
-                    d.set_item("members", ms)?;
                 }
             }
             out.push(d);
         }
         Ok(out)
+    }
+
+    /// One stage node's decoded `members`, as `nodes()` gives them, decoding no other node.
+    fn stage_members<'py>(&self, py: Python<'py>, id: NodeId) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        match self.store.node(id)? {
+            node::NodeKey::Stage { members, .. } => members_to_py(py, &members),
+            _ => Err(PyValueError::new_err(format!("node {id} is not a stage"))),
+        }
     }
 
     /// The marked output node ids, in mark order (what an IR evaluator returns, in order).
@@ -707,7 +723,12 @@ for kw in ({}, {'maximal_fusion': True}):
     assert [m['name'] for m in stage['members']] == ['pt', 'neg']
     assert stage['members'][0]['inputs'] == [('input', 0)]
     assert stage['members'][1]['inputs'] == [('member', 0)]
+    lean = [n for n in red.nodes(members=False) if n['kind'] == 'stage'][0]
+    assert 'members' not in lean and lean['n_members'] == 2
+    assert red.stage_members(lean['id']) == stage['members']
     assert red.node_map()[dead] is None
+assert 'is not a stage' in raises(ValueError, red.stage_members, 0)
+assert 'no node with id 99' in raises(ValueError, red.stage_members, 99)
 raises(ValueError, s.reduce, outputs=[99])
 
 red2, rep2 = back.reduce()
@@ -721,6 +742,10 @@ raises(ValueError, s.reduction_report, outputs=[99])
 bad_member = (b'GIR1' + struct.pack('<IBII', 1, 4, 0, 1) + struct.pack('<I', 5) + b'src|x'
               + struct.pack('<II', 0, 0))
 assert 'unparseable stage member' in raises(ValueError, gc.GraphStore.deserialize(bad_member).nodes)
+assert gc.GraphStore.deserialize(bad_member).nodes(members=False)[0]['n_members'] == 1
+assert 'unparseable stage member' in raises(
+    ValueError, gc.GraphStore.deserialize(bad_member).stage_members, 0
+)
 ");
     }
 

@@ -35,7 +35,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, TypeVar
 
-from graphed.core import DurablePlanV2, GraphStore, OpSpec, Partition, StageSpec, Task
+from graphed.core import DurablePlanV2, OpSpec, Partition, StageSpec, Task
 from graphed.core.execution import WorkerResources
 
 from .aggregate import (
@@ -46,7 +46,6 @@ from .aggregate import (
     external_evaluators,
     overriding,
     per_output,
-    plan_services,
     read_label,
     resolve_backend,
     worker_backend,
@@ -58,16 +57,18 @@ from .execute import (
     CompiledGraph,
     Frame,
     Key,
+    PackedFrames,
     compile_ir,
     evaluate_ir,
     external_key,
     ir_cone,
+    ir_nodes,
     node_key,
     refuse_chunk_partials,
     resolved_partition,
 )
 from .projection import read_columns
-from .services import Bindable, Resolvable, bind_externals
+from .services import Bindable, Resolvable, bind_externals, referenced_services
 from .session import Session
 from .varied import refuse_boundary
 from .write import PartitionedSource, declared_columns, steps_for
@@ -267,7 +268,7 @@ class _MapWrite:
     columns: tuple[str, ...] | None
     backend_factory: Callable[[], Any] | str
     externals: tuple[tuple[str, Callable[..., object]], ...]
-    frames: tuple[tuple[Key, Frame], ...]
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...]
     route: tuple[str, str, int]
     variation_labels: tuple[Any, ...] | None
 
@@ -322,7 +323,7 @@ class _Gather:
     barrier_inputs: tuple[int, ...]
     backend_factory: Callable[[], Any] | str
     externals: tuple[tuple[str, Callable[..., object]], ...]
-    frames: tuple[tuple[Key, Frame], ...]
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...]
     n_left: int | None
     reduce: Callable[[list[Any]], Any] | None
     variation_labels: tuple[Any, ...] | None
@@ -462,7 +463,7 @@ def join_plan(
 
 
 def _barrier_sides(
-    builder: str, outputs: Sequence[Array], store: GraphStore
+    builder: str, outputs: Sequence[Array], nodes: Sequence[Mapping[str, Any]]
 ) -> tuple[int, tuple[int, ...], list[tuple[str, int, PartitionedSource]], set[int]]:
     """Return the barrier node, its inputs, the source each input reads, and the cone after it.
 
@@ -470,7 +471,6 @@ def _barrier_sides(
     """
     is_join = builder == "join_plan"
     session = outputs[0].session
-    nodes = store.nodes()
     barriers = [i for i, n in enumerate(nodes) if n["kind"] == ("join" if is_join else "exchange")]
     if not barriers:
         raise TypeError(
@@ -497,7 +497,7 @@ def _barrier_sides(
             f"join_plan cannot run gak.join(grouped=True, how={how!r}) per dest: its unmatched "
             "build rows regroup across dests; use how='inner' or 'left', or grouped=False"
         )
-    post = ir_cone(nodes, store.outputs(), stop=(barrier,))
+    post = ir_cone(nodes, [n["id"] for n in nodes if n["output"]], stop=(barrier,))
     if any(nodes[i]["kind"] == "source" for i in post):
         raise TypeError(
             f"{builder}: an operation after the {nodes[barrier]['kind']} reads a source directly, "
@@ -563,18 +563,17 @@ def _build(
     session = outputs[0].session
     compiled = compile_ir(session, *outputs) if compiled is None else compiled
     ir = bytes(compiled.ir)
-    store = GraphStore.deserialize(ir)
-    nodes = store.nodes()
-    barrier, targets, sides, post = _barrier_sides(builder, outputs, store)
+    nodes = ir_nodes(ir)  # one decode for every check below; none reads stage members
+    barrier, targets, sides, post = _barrier_sides(builder, outputs, nodes)
     params = dict(nodes[barrier]["params"])
-    refuse_chunk_partials(compiled, as_outputs=fold is None)
+    refuse_chunk_partials(compiled, as_outputs=fold is None, nodes=nodes)
     if fold is not None:
         fold = (per_output(fold[0], on_compiled, outputs, _slot_of(compiled)), fold[1], fold[2])
 
     backend_id = _backend_identity(session, backend)
     factory = worker_backend(session, backend)
-    wired = overriding(external_evaluators(session, compiled), externals)
-    frames = compiled.correspondence.frames
+    wired = overriding(external_evaluators(session, compiled, nodes), externals)
+    frames = PackedFrames.pack(compiled.correspondence.frames)
     steps = [steps_for(data, steps_per_file) for _, _, data in sides]
     side_parts = [data.partitions(n) for n, (_, _, data) in zip(steps, sides, strict=True)]
     if params.get("how") == "positional":
@@ -641,7 +640,7 @@ def _build(
     return DurablePlanV2(
         ir=ir,
         stages=tuple(stages),
-        services=plan_services(session, compiled, names),
+        services=referenced_services(session, nodes, names),
         finalize=None if finalize is None else OpSpec.from_callable(finalize),
     )
 
