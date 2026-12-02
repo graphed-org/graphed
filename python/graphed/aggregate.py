@@ -57,6 +57,7 @@ from .execute import (
     Frame,
     Key,
     OnFailure,
+    PackedFrames,
     _compile_cone,
     compile_ir,
     evaluate_ir,
@@ -232,7 +233,7 @@ class _PartitionReduce(Generic[V]):
     variation_labels: tuple[Any, ...] | None = None
     #: §8.2(i)'s frames re-keyed onto the shipped IR, one per key: what lets EVERY raw worker
     #: failure point at the user's line, labelled or not.
-    frames: tuple[tuple[Key, Frame], ...] = ()
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...] = ()
     #: `aggregate_plan(store=)`: the checkpoint root each task captures its input and partial into,
     #: for `graphed.debug.replay`. The input is the chunk as read: buffers a projected read skipped
     #: stay unread placeholders.
@@ -414,7 +415,7 @@ def _type_string(value: object, limit: int = 200) -> str:
 
 
 def attribute_failures(
-    frames: Sequence[tuple[Key, Frame]],
+    frames: Iterable[tuple[Key, Frame]],
     partition: str | Callable[[], str],
     variation_labels: Sequence[Any] | None = None,
     opt_level: int = 1,
@@ -427,9 +428,9 @@ def attribute_failures(
     ``partition`` may be a callable, so a task pays for its label only when it fails.
     """
     entries = dict(variation_labels or ())
-    by_key = dict(frames)
-    if not entries and not by_key:
+    if not entries and not frames:
         return None
+    by_key = functools.cache(lambda: dict(frames))  # a task that never fails never decodes them
 
     def attribute(
         key: Key, op: str, ins: list[object], exc: BaseException
@@ -444,7 +445,7 @@ def attribute_failures(
         if entry is not None:
             labels, frame = entry
         else:
-            frame = by_key.get(key)
+            frame = by_key().get(key)
             if frame is None:
                 return None
             labels = ()
@@ -916,7 +917,7 @@ def aggregate_plan(
         externals=tuple(wired.items()),
         reduce=by_value(reduce),
         variation_labels=None if on_compiled is None else on_compiled(compiled),
-        frames=compiled.correspondence.frames,
+        frames=PackedFrames.pack(compiled.correspondence.frames),
         store=None if store is None else os.fspath(store),
         storage_options=tuple((storage_options or {}).items()),
         writes=tuple(_shipped(w, slot) for w in writes),

@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import graphlib
 import heapq
-from collections.abc import Callable, Collection, Mapping, Sequence
+import pickle
+import zlib
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache, partial
 from typing import Any, ClassVar
@@ -40,6 +42,7 @@ __all__ = [
     "CompiledGraph",
     "Correspondence",
     "OnFailure",
+    "PackedFrames",
     "compile_ir",
     "evaluate_ir",
     "ir_nodes",
@@ -54,6 +57,27 @@ Key = tuple[int, int | None]
 #: §8.2(iii)'s attribution hook: `(key, op name, input values, the failure) -> the exception to
 #: raise instead`, or `None` to re-raise the original untouched.
 OnFailure = Callable[[Key, str, list[object], BaseException], BaseException | None]
+
+
+@dataclass(frozen=True)
+class PackedFrames:
+    """§8.2(i)'s per-key frames as one compressed blob, decoded only when a task fails."""
+
+    blob: bytes = b""
+
+    @classmethod
+    def pack(cls, frames: Iterable[tuple[Key, Frame]]) -> PackedFrames:
+        """Return ``frames`` packed; no frames pack to an empty blob."""
+        frames = tuple(frames)
+        return cls(zlib.compress(pickle.dumps(frames, protocol=5), 1) if frames else b"")
+
+    def __bool__(self) -> bool:
+        """Whether any frames are packed."""
+        return bool(self.blob)
+
+    def __iter__(self) -> Iterator[tuple[Key, Frame]]:
+        """Decode and yield the packed ``(key, frame)`` pairs."""
+        return iter(pickle.loads(zlib.decompress(self.blob)) if self.blob else ())
 
 
 @dataclass(frozen=True)

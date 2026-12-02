@@ -58,6 +58,7 @@ from .execute import (
     CompiledGraph,
     Frame,
     Key,
+    PackedFrames,
     compile_ir,
     evaluate_ir,
     external_key,
@@ -267,7 +268,7 @@ class _MapWrite:
     columns: tuple[str, ...] | None
     backend_factory: Callable[[], Any] | str
     externals: tuple[tuple[str, Callable[..., object]], ...]
-    frames: tuple[tuple[Key, Frame], ...]
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...]
     route: tuple[str, str, int]
     variation_labels: tuple[Any, ...] | None
 
@@ -322,7 +323,7 @@ class _Gather:
     barrier_inputs: tuple[int, ...]
     backend_factory: Callable[[], Any] | str
     externals: tuple[tuple[str, Callable[..., object]], ...]
-    frames: tuple[tuple[Key, Frame], ...]
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...]
     n_left: int | None
     reduce: Callable[[list[Any]], Any] | None
     variation_labels: tuple[Any, ...] | None
@@ -575,7 +576,7 @@ def _build(
     backend_id = _backend_identity(session, backend)
     factory = worker_backend(session, backend)
     wired = overriding(external_evaluators(session, compiled, nodes), externals)
-    frames = compiled.correspondence.frames
+    frames = PackedFrames.pack(compiled.correspondence.frames)
     steps = [steps_for(data, steps_per_file) for _, _, data in sides]
     side_parts = [data.partitions(n) for n, (_, _, data) in zip(steps, sides, strict=True)]
     if params.get("how") == "positional":
