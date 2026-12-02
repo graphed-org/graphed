@@ -30,7 +30,7 @@ def test_kill_then_resume_equals_uninterrupted(store_url: str) -> None:
     assert res.report.skipped == 4
     assert res.report.executed == 2
     assert np.array_equal(res.value, analyses.reference())
-    assert set(FsspecStore(store_url).completed()) == {plan.task_id(p) for p in plan.partitions}
+    assert set(FsspecStore(store_url).completed()) == h.run_resumable_ids(plan)
 
 
 def test_shuffle_kill_then_resume_equals_uninterrupted(store_url: str, tmp_path: Path) -> None:

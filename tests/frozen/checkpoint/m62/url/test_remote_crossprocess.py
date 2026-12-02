@@ -28,7 +28,7 @@ def test_other_process_resumes_from_the_url_alone(shared_url: str, tmp_path: Pat
     assert value == analyses.reference().tolist()
 
     done = parent.completed()
-    assert set(done) == {plan.task_id(p) for p in plan.partitions}
+    assert set(done) == h.run_resumable_ids(plan)
     for entry in done.values():
         blob = parent.get(entry.blob)
         assert blob is not None

@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import m49_analyses
 
-from graphed.checkpoint import Store, run_resumable
+from graphed.checkpoint import PickleCodec, Store, run_resumable
+from graphed.checkpoint.resume import _task_ids
 from graphed.checkpoint.retry import Quarantine, RetryN
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def test_one_poisoned_variation_dead_letters_the_whole_composite(tmp_path: Path)
     assert poisoned.report.dead == 1
     assert poisoned.report.executed == len(dp.partitions) - 1
     (descriptor,) = poisoned.report.dead_letters
-    assert descriptor["task_id"] == dp.task_id(first)
+    assert descriptor["task_id"] == _task_ids(dp, PickleCodec(), "run_resumable")[1][0][0]
     assert (descriptor["entry_start"], descriptor["entry_stop"]) == (
         first.entry_start,
         first.entry_stop,

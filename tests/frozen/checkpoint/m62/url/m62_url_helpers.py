@@ -11,6 +11,14 @@ from typing import Any
 
 import analyses
 
+from graphed.checkpoint import PickleCodec
+from graphed.checkpoint.resume import _task_ids
+
+
+def run_resumable_ids(plan: Any) -> set[str]:
+    """Return the keys ``run_resumable`` journals the plan's tasks under."""
+    return set(_task_ids(plan, PickleCodec(), "run_resumable")[1][0])
+
 
 def record_objects(store: Any, prefix: str) -> list[bytes]:
     """Return the bytes of every object under ``prefix``, in name order."""

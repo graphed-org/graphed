@@ -290,8 +290,11 @@ plan = DurablePlan(
     empty=OpSpec("ref", "builtins:float"),
     partitions=tuple(Partition("mem://m74x", "Events", i, i + 1) for i in range(3)),
 )
-print(ck.run_resumable(plan, ck.Store(sys.argv[1])).value)
-for key in (ck.check_resumable, lambda plan: ck.resumable(plan, sys.argv[1] + "-r")):
+for key in (
+    lambda plan: print(ck.run_resumable(plan, ck.Store(sys.argv[1])).value),
+    ck.check_resumable,
+    lambda plan: ck.resumable(plan, sys.argv[1] + "-r"),
+):
     try:
         key(plan)
     except TypeError as exc:
@@ -302,18 +305,19 @@ for key in (ck.check_resumable, lambda plan: ck.resumable(plan, sys.argv[1] + "-
 
 
 @pytest.mark.parametrize("path", ["", *rs._CLOUDPICKLE_PRIVATE.values()])
-def test_a_missing_cloudpickle_private_name_refuses_keys_only(tmp_path: Path, path: str) -> None:
+def test_a_missing_cloudpickle_private_name_refuses_every_keyed_runner(
+    tmp_path: Path, path: str
+) -> None:
     script = _PRIVATE_GONE.format(delete=f"del cp.{path}" if path else "")
     run = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, check=False
     )
     assert run.returncode == 0, run.stderr
-    value, *refusals = run.stdout.splitlines()
-    assert value == "3.0"
+    refusals = run.stdout.splitlines()
     if not path:
-        assert refusals == ["accepted"] * 2
+        assert refusals == ["3.0", "accepted", "accepted", "accepted"]
         return
-    assert len(refusals) == 2
+    assert len(refusals) == 3
     for refusal in refusals:
         assert refusal.startswith(
             f"refused: resumable cannot key tasks with cloudpickle {cloudpickle.__version__}: "

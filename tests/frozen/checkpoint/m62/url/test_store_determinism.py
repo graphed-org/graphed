@@ -27,7 +27,7 @@ def test_plan_bytes_and_task_ids_do_not_depend_on_the_store(
     remote_value = run_resumable(plan, remote).value
     assert plan.to_bytes() == before
 
-    task_ids = {plan.task_id(p) for p in plan.partitions}
+    task_ids = h.run_resumable_ids(plan)
     local_records = h.local_lines(Path(local.journal_path))
     remote_records = h.record_objects(remote, remote.journal_path)
     assert {json.loads(r)["task_id"] for r in local_records} == task_ids
