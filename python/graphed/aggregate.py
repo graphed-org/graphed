@@ -79,9 +79,9 @@ from .write import (
     declared_columns,
     join_part,
     prepare_part,
-    refuse_directory_part,
     remove_staging,
     sources_read,
+    staged_file,
     staging_dir,
     steps_for,
 )
@@ -277,7 +277,8 @@ class _PartitionReduce(Generic[V]):
                     paths = [final for _, final, _ in parts]
                     result = _adopted(backend, self.reduce([*values, *paths]))
                     # a part takes its final name only once the whole task has succeeded
-                    for staged, final, options in parts:
+                    written = [(s, f, o) for s, f, o in parts if staged_file(s, f, **o)]
+                    for staged, final, options in written:
                         commit_part(staged, final, **options)
                 finally:
                     for directory, options in staging.items():
@@ -1125,7 +1126,6 @@ class _PartSink:
             )
             prepare_part(self.path, **self.storage_options)
             self.codec(value, self.path, meta)
-        refuse_directory_part(self.path, **self.storage_options)
 
 
 @dataclass(frozen=True)

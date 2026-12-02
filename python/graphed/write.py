@@ -230,22 +230,27 @@ def staging_dir(destination: str, attempt: str) -> str:
     return join_part(destination, f".graphed-staging-{attempt}")
 
 
-def refuse_directory_part(staged: str, **storage_options: Any) -> None:
-    """Refuse a part its codec wrote as a directory: a part is one file, moved whole."""
-    fs, where = part_fs(staged, **storage_options)
-    if os.path.isdir(where) if fs is None else fs.isdir(where):
-        name = staged.replace(os.sep, "/").split("/.graphed-staging-", 1)[-1].split("/", 1)[-1]
-        raise IsADirectoryError(f"part {name!r} was written as a directory, not one file")
-
-
-def commit_part(staged: str, path: str, **storage_options: Any) -> None:
-    """Move part ``staged`` to its final ``path``, replacing what is there.
+def staged_file(staged: str, path: str, **storage_options: Any) -> bool:
+    """Whether a codec wrote part ``path`` at ``staged``, refusing a directory: a part is one file.
 
     A codec that wrote nothing there (one that only reports, say) leaves nothing to move.
     """
+    fs, where = part_fs(staged, **storage_options)
+    if fs is None:
+        found, isdir = os.path.lexists(where), os.path.isdir(where)
+    else:
+        try:
+            found, isdir = True, fs.info(where)["type"] == "directory"
+        except FileNotFoundError:
+            found = isdir = False
+    if isdir:
+        raise IsADirectoryError(f"part {path!r} was written as a directory, not one file")
+    return found
+
+
+def commit_part(staged: str, path: str, **storage_options: Any) -> None:
+    """Move part ``staged`` to its final ``path``, replacing what is there."""
     fs, source = part_fs(staged, **storage_options)
-    if not (os.path.lexists(source) if fs is None else fs.exists(source)):
-        return
     _, where = prepare_part(path, **storage_options)
     if fs is None:
         os.replace(source, where)

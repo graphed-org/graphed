@@ -183,7 +183,7 @@ def test_a_part_written_as_a_directory_fails_its_task(tmp_path: Path) -> None:
     def codec(value: object, path: str, kv: Mapping[str, str] | None) -> None:
         os.makedirs(path)
 
-    with pytest.raises(IsADirectoryError, match=r"'w0-0\.json' was written as a directory"):
+    with pytest.raises(IsADirectoryError, match=r"w0-0\.json' was written as a directory"):
         run(tmp_path, codec)
     assert os.listdir(tmp_path) == []
 

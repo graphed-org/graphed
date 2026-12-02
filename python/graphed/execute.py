@@ -370,9 +370,7 @@ def evaluate_ir(
     last = _last_consumers([inputs[nid] for nid in order], keep=set(returned))
     release = {order[at]: done for at, done in last.items()}
     vals: list[object] = [None] * len(nodes)
-    stages_left = sum(
-        nid < len(nodes) and nodes[nid]["kind"] == "stage" for nid in order if nid not in skipped
-    )
+    stages_left = sum(nd["kind"] == "stage" for nid, nd in enumerate(nodes) if nid not in skipped)
     if not stages_left:
         del store
     for nid in order:
