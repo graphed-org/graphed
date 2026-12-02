@@ -100,8 +100,8 @@ pub(crate) fn reduce_oriented(
     )
 }
 
-/// Passes 2–4 over pass 1's output (`dead_code_elimination` of an arena of `input_nodes` nodes),
-/// the only pass that reads the arena, so a store can run it under its lock and the rest without.
+/// Passes 2–4 over pass 1's output (`dead_code_elimination` of an arena of `input_nodes` nodes);
+/// none of them reads the arena.
 #[allow(
     clippy::indexing_slicing,
     reason = "each pass's remap is total over the graph the previous pass produced"

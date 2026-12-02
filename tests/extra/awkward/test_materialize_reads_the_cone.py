@@ -46,6 +46,8 @@ def test_head_and_a_sample_decode_no_node_their_arrays_do_not_reach(tmp_path: Pa
     assert graphed.materialize(out, entries=2).tolist() == [2.0, 4.0]
     assert graphed.materialize(out).tolist() == [2.0, 4.0, 6.0]
     assert counting.decoded == []
+    reached = session._reached([out])
+    assert [nd["id"] for _, nd in reached] == [nid for nid, _ in reached] != []
 
 
 def test_a_sample_spanning_chunks_asks_what_pairs_by_chunk_of_no_whole_store() -> None:

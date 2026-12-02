@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import awkward as ak
 import numpy as np
@@ -41,6 +41,11 @@ def test_equal_params_share_one_read_only_mapping_and_typed_values_stay_apart() 
     assert math.copysign(1.0, negative["scalar"]) == -1.0
     one, true = params(a * 1), params(a * True)
     assert (type(one["scalar"]), type(true["scalar"])) == (int, bool)
+    zero32, negative32 = (
+        session.record_op("mul", [a], {"scalar": cast("Any", np.float32(z))}) for z in (0, -0.0)
+    )
+    assert math.copysign(1.0, params(negative32)["scalar"]) == -1.0
+    assert params(zero32) is not params(negative32)
 
 
 def test_a_node_holds_its_one_site_alone_and_the_sourcemap_reads_its_first() -> None:

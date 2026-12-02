@@ -17,7 +17,7 @@ import warnings
 from array import array
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, SupportsFloat, TypeVar, cast
 
 import graphed.core
 
@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 def evaluator_key(content_hash: str, params: Mapping[str, object]) -> str:
     """Return what picks an External's evaluator: its payload hash plus its params."""
     return content_hash + "|" + json.dumps(params, sort_keys=True, separators=(",", ":"))
+
+
+def _param_key(value: object) -> object:
+    """``value`` as the store tells it apart: an index as itself, any other number by its bits."""
+    if isinstance(value, int | str) or hasattr(value, "__index__"):
+        return value
+    return float(cast("SupportsFloat", value)).hex()
 
 
 def _fn_label(fn: object) -> str:
@@ -428,7 +435,8 @@ class Session:
         for nid, landed in enumerate(cone.node_map()):
             if landed is not None:
                 ids[landed[0]] = nid
-        for node in nodes:
+        for nid, node in zip(ids, nodes, strict=True):
+            node["id"] = nid
             node["inputs"] = [ids[i] for i in node["inputs"]]
         return list(zip(ids, nodes, strict=True))
 
@@ -843,9 +851,7 @@ class Session:
         self._forms.setdefault(node_id, form)
         if op is not None and node_id not in self._ops:
             name, params, ids = op
-            key = tuple(
-                (k, type(v), v.hex() if isinstance(v, float) else v) for k, v in params.items()
-            )
+            key = tuple((k, type(v), _param_key(v)) for k, v in params.items())
             shared = self._params.get(key)
             if shared is None:
                 shared = self._params[key] = types.MappingProxyType(params)
