@@ -1,9 +1,10 @@
-"""A resumed join reuses its blocks when only the frames its tasks ship differ."""
+"""A resumed join reuses its blocks when only the frames or endpoints its tasks ship differ."""
 
 from __future__ import annotations
 
 import pickle
 import runpy
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -11,9 +12,14 @@ from typing import Any
 import awkward as ak
 import pytest
 
+sys.path.insert(0, str(Path(__file__).parents[2] / "frozen" / "awkward" / "m68c"))
+from m68c_services_harness import corrected, serve, two_sources
+
+import graphed
 import graphed.execute
 from graphed.checkpoint import Store, run_shuffle_resumable
-from graphed.core import DurablePlanV2
+from graphed.core import DurablePlanV2, OpSpec, Partition, StageSpec, Task
+from graphed.services import ServiceSpec, bind_services
 
 _USER = """\
 import graphed
@@ -63,3 +69,34 @@ def test_a_rebuild_differing_only_in_frames_reuses_every_block(
     total = sum(len(stage.tasks) for stage in first.stages)
     assert (done.report.executed, again.report.executed, again.report.skipped) == (total, 0, total)
     assert again.value == done.value
+
+
+def test_a_rebound_endpoint_reuses_every_block(tmp_path: Path) -> None:
+    ev, lu = two_sources()
+    plan = graphed.join_plan(graphed.join(corrected(ev), lu, on=["run"]), steps_per_file=2)
+    store = Store(tmp_path / "store")
+    with serve() as first:
+        done = run_shuffle_resumable(bind_services(plan, {"sf": first.url}), store)
+    with serve() as second:
+        assert second.url != first.url
+        again = run_shuffle_resumable(bind_services(plan, {"sf": second.url}), store)
+    total = sum(len(stage.tasks) for stage in plan.stages)
+    assert (done.report.executed, again.report.executed, again.report.skipped) == (total, 0, total)
+
+
+class _Unflagged:
+    def bind_services(self, endpoints: Any) -> _Unflagged:
+        return self
+
+    def __call__(self, task: Task, inputs: Any, resources: Any) -> bytes:
+        return b"block"
+
+
+def test_a_plan_resumable_refuses_is_refused_before_the_store_opens(tmp_path: Path) -> None:
+    tasks = (Task(0, Partition("src", "e", 0, 1)),)
+    stage = StageSpec("map_write", process=OpSpec.from_callable(_Unflagged()), tasks=tasks)
+    plan = DurablePlanV2(ir=b"x", stages=(stage,), services=(ServiceSpec("sf", "http"),))
+    root = tmp_path / "store"
+    with pytest.raises(TypeError, match="does not declare checkpointable"):
+        run_shuffle_resumable(bind_services(plan, {"sf": "http://h:1"}), root)
+    assert not root.exists()

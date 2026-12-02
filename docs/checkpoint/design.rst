@@ -585,8 +585,9 @@ worker thread writes its own journal under it. A worker that cannot reach it rai
 unchanged. ``reused`` on the returned process (on each stage's, for a ``DurablePlanV2``) counts the
 tasks the store held, and the same count is logged at INFO on ``graphed.checkpoint``.
 
-``run_resumable`` and ``run_shuffle_resumable`` key a task by the process's spec, not by what a
-worker runs, so a store written by one is not reused by ``resumable`` or the reverse: every task
+``run_resumable`` keys a task by the process's spec, not by what a worker runs, and
+``run_shuffle_resumable`` takes ``resumable``'s key under its own salt, so a store written by
+either is not reused by ``resumable`` or the reverse: every task
 runs again, as on an empty store, and a warning says none was reused. Pick one for a given store.
 
 **What the key sees.** The key is what a worker runs, pickled the way cloudpickle ships it, with

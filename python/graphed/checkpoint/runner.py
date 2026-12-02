@@ -22,10 +22,10 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from graphed.core import DurablePlan, DurablePlanV2, Partition
+from graphed.core import DurablePlan, DurablePlanV2, OpSpec, Partition
 from graphed.core.worker_warnings import without_warnings
 from graphed.services import require_bound
 
@@ -227,16 +227,26 @@ def run_shuffle_resumable(
 
     Stage-process convention: ``process(task, inputs, resources) -> bytes`` where ``inputs`` is the
     tuple of upstream dep block payloads (empty for stage 0). A plan with unbound ``services`` is
-    refused before its first task (``graphed.services.require_bound``). The store's environment
-    record is checked as :func:`run_resumable` checks it.
+    refused before its first task (``graphed.services.require_bound``), and a plan
+    :func:`~graphed.checkpoint.resumable` refuses with ``TypeError`` is refused the same way, both
+    before any store I/O. The store's environment record is checked as :func:`run_resumable`
+    checks it.
     """
     require_bound(plan)
+    # `resumable`'s key, taken before binding as `resumable` takes it so an endpoint stays out
+    keyed = plan
+    if plan.services:
+        keyed = replace(
+            plan,
+            stages=tuple(
+                replace(s, process=OpSpec(s.process.kind, s.process.ref, s.process.blob_b64))
+                for s in plan.stages
+            ),
+        )
+    _, keys = _task_ids(keyed, PickleCodec(), "run_shuffle_resumable")
     store = as_store(store, storage_options)
     completed = store.completed()
     check_environment(store, completed, "", accept_environment)
-    # the key `resumable` journals under, so a block's id ignores what `checkpoint_ignore` names;
-    # its own salt keeps this runner's raw blocks apart from `resumable`'s codec-encoded ones
-    _, keys = _task_ids(plan, PickleCodec(), "run_shuffle_resumable")
     warn_unreused(store, completed, plan, (tid for stage_keys in keys for tid in stage_keys))
     report = ResumeReport()
     committed = 0
