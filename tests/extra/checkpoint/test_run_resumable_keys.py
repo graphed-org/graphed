@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import operator
+import pickle
 import runpy
+import threading
 from pathlib import Path
 
 import awkward as ak
 import pytest
 
 from graphed.checkpoint import Store, run_resumable
-from graphed.core import DurablePlan, OpSpec
+from graphed.core import DurablePlan, OpSpec, Partition
 
 _USER = """\
 import graphed
@@ -60,3 +62,27 @@ def test_another_process_reuses_no_task(tmp_path: Path) -> None:
     total = done.report.executed
     assert (other.report.executed, other.report.skipped) == (total, 0)
     assert (sum(done.value), sum(other.value)) == (20.0, 30.0)
+
+
+class _LockCodec:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+    def encode(self, value: object) -> bytes:
+        return pickle.dumps(value)
+
+    def decode(self, blob: bytes) -> object:
+        return pickle.loads(blob)
+
+
+def test_an_unkeyable_codec_is_refused_by_name(tmp_path: Path) -> None:
+    plan = DurablePlan(
+        ir=b"ir",
+        process=OpSpec.from_ref("builtins:len"),
+        combine=OpSpec.from_ref("operator:add"),
+        empty=OpSpec.from_ref("builtins:int"),
+        partitions=(Partition("abc", "", 0, 1),),
+    )
+    with pytest.raises(TypeError, match=r"cannot key the codec <.*_thread\.lock"):
+        run_resumable(plan, tmp_path / "store", codec=_LockCodec())
+    assert not (tmp_path / "store").exists()

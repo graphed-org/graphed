@@ -92,12 +92,13 @@ def run_resumable(
 
     The store's environment record is checked as :func:`graphed.checkpoint.resumable` checks it
     (salt ``""``), with ``accept_environment``. A task is journaled and dead-lettered under the key
-    :func:`~graphed.checkpoint.resumable` gives it, under this runner's own salt, and a plan whose
-    process ``resumable`` refuses to key is refused with ``TypeError`` before any store I/O.
+    :func:`~graphed.checkpoint.resumable` gives it, under this runner's own salt, and a plan
+    ``resumable`` refuses (an already-resumable process, ``services`` whose process does not
+    declare ``checkpointable``, a process or ``codec`` that cannot be keyed) is refused with
+    ``TypeError`` before any store I/O.
     """
     codec = codec or PickleCodec()
-    _, (keys,) = _task_ids(plan, codec, "run_resumable")
-    process = plan.process.resolve()
+    (process,), (keys,) = _task_ids(plan, codec, "run_resumable")
     combine = plan.combine.resolve()
     empty = plan.empty.resolve()
     if error_budget is None:

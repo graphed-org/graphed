@@ -26,4 +26,4 @@ pinned by `core/m8`, `core/m39`, `core/m40` and `preserve/m68`.
 Each pin compares against the key `run_resumable` journals under,
 `_task_ids(plan, PickleCodec(), "run_resumable")` (private, as `_SimulatedInterrupt` already is in these
 suites), instead of `plan.task_id(p)`. Every other assertion is unchanged. Against the pre-fix runner the
-corrected pins fail (7 of the url/local members), so they still discriminate which key the store holds.
+corrected pins fail, so they still discriminate which key the store holds.
