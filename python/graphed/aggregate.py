@@ -415,7 +415,7 @@ def _type_string(value: object, limit: int = 200) -> str:
 
 
 def attribute_failures(
-    frames: Iterable[tuple[Key, Frame]],
+    frames: PackedFrames | Sequence[tuple[Key, Frame]],
     partition: str | Callable[[], str],
     variation_labels: Sequence[Any] | None = None,
     opt_level: int = 1,
@@ -430,7 +430,6 @@ def attribute_failures(
     entries = dict(variation_labels or ())
     if not entries and not frames:
         return None
-    by_key = functools.cache(lambda: dict(frames))  # a task that never fails never decodes them
 
     def attribute(
         key: Key, op: str, ins: list[object], exc: BaseException
@@ -445,7 +444,7 @@ def attribute_failures(
         if entry is not None:
             labels, frame = entry
         else:
-            frame = by_key().get(key)
+            frame = dict(frames).get(key)  # decoded only here: a task that never fails never pays
             if frame is None:
                 return None
             labels = ()
@@ -557,16 +556,13 @@ def shipped_evaluators(
 
 
 def plan_services(
-    session: Session,
-    compiled: CompiledGraph,
-    names: Sequence[str] | None = None,
-    nodes: Sequence[Mapping[str, Any]] | None = None,
+    session: Session, compiled: CompiledGraph, names: Sequence[str] | None = None
 ) -> tuple[ServiceSpec, ...]:
     """Return the ``Plan.services`` of a plan over ``compiled``.
 
     The session's specs its External nodes name, plus ``names``.
     """
-    return referenced_services(session, ir_nodes(compiled) if nodes is None else nodes, names)
+    return referenced_services(session, ir_nodes(compiled), names)
 
 
 def _max(a: Any, b: Any) -> Any:
@@ -932,7 +928,7 @@ def aggregate_plan(
         combine=WarnedCombine(_adopting(by_value(combine), factory)),
         empty=_adopting(by_value(empty), factory),
         tasks=tasks,
-        services=plan_services(session, compiled, services, nodes),
+        services=referenced_services(session, nodes, services),
         finalize=WarnedFinalize(None if finalize is None else by_value(finalize)),
     )
 
