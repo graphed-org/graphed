@@ -347,14 +347,14 @@ impl<'a> Reader<'a> {
                 let params = self.params()?;
                 let inputs = self.inputs(idx)?;
                 NodeKey::External {
-                    descriptor: PayloadDescriptor {
+                    descriptor: Box::new(PayloadDescriptor {
                         kind,
                         content_hash,
                         framework,
                         version,
                         io_schema,
                         preprocessing_ref,
-                    },
+                    }),
                     params,
                     inputs,
                 }

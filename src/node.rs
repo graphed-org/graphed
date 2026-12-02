@@ -63,7 +63,8 @@ pub(crate) enum NodeKey {
         inputs: Vec<NodeId>,
     },
     External {
-        descriptor: PayloadDescriptor,
+        /// boxed: the largest variant's field, so the arena's every key would otherwise pay its size
+        descriptor: Box<PayloadDescriptor>,
         params: ParamMap,
         inputs: Vec<NodeId>,
     },
@@ -379,7 +380,7 @@ mod tests {
         assert_eq!(format!("{j1}"), j1.label());
         // External label with params (non-empty branch); Stage token
         let ext = NodeKey::External {
-            descriptor: ext_desc(),
+            descriptor: Box::new(ext_desc()),
             params: pm(vec![("k", ParamValue::Int(1))]),
             inputs: vec![],
         };
@@ -419,12 +420,12 @@ mod tests {
     fn external_tokens_separate_descriptors_that_differ_in_any_field() {
         let ext = |kind: &str, content_hash: &str, preprocessing_ref: Option<&str>| {
             NodeKey::External {
-                descriptor: PayloadDescriptor {
+                descriptor: Box::new(PayloadDescriptor {
                     kind: kind.into(),
                     content_hash: content_hash.into(),
                     preprocessing_ref: preprocessing_ref.map(Into::into),
                     ..ext_desc()
-                },
+                }),
                 params: pm(vec![]),
                 inputs: vec![],
             }

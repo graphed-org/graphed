@@ -19,7 +19,9 @@ use std::sync::{Mutex, MutexGuard};
 #[cfg(loom)]
 use loom::sync::{Mutex, MutexGuard};
 
-use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+
+use hashbrown::hash_table::{Entry, HashTable};
 
 use crate::node::{index, NodeId, NodeKey, PayloadDescriptor};
 use crate::optimizer::{self, NodeMap, ReductionReport, RewriteEngine};
@@ -37,7 +39,9 @@ impl std::fmt::Display for BadNodeId {
 
 struct Inner {
     nodes: Vec<NodeKey>,
-    intern: HashMap<NodeKey, NodeId>,
+    /// ids into `nodes`, hashed by `hasher` over the key they index
+    intern: HashTable<NodeId>,
+    hasher: RandomState,
     outputs: Vec<NodeId>,
     /// §8.2(i), populated only by [`GraphStore::from_reduced`]: where each node of the arena this
     /// store was REDUCED FROM landed here. Empty for every hand-built or deserialized store —
@@ -60,7 +64,8 @@ impl GraphStore {
         Self {
             inner: Mutex::new(Inner {
                 nodes: Vec::new(),
-                intern: HashMap::new(),
+                intern: HashTable::new(),
+                hasher: RandomState::new(),
                 outputs: Vec::new(),
                 node_map: Vec::new(),
             }),
@@ -78,21 +83,47 @@ impl GraphStore {
     }
 
     /// Intern a key, validating any input ids in the same critical section.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "the table holds only ids already pushed to the arena"
+    )]
     fn intern(&self, key: NodeKey) -> Result<NodeId, BadNodeId> {
         let mut g = self.lock();
-        let len = g.nodes.len() as NodeId;
+        let Inner {
+            nodes,
+            intern,
+            hasher,
+            ..
+        } = &mut *g;
+        let len = nodes.len() as NodeId;
         for &i in key.inputs() {
             if i >= len {
                 return Err(BadNodeId(i));
             }
         }
-        if let Some(&id) = g.intern.get(&key) {
-            return Ok(id);
+        let arena = &*nodes;
+        let hash = hasher.hash_one(&key);
+        match intern.entry(
+            hash,
+            |&id| arena[index(id)] == key,
+            |&id| hasher.hash_one(&arena[index(id)]),
+        ) {
+            Entry::Occupied(hit) => Ok(*hit.get()),
+            Entry::Vacant(slot) => {
+                slot.insert(len);
+                nodes.push(key);
+                Ok(len)
+            }
         }
-        let id = g.nodes.len() as NodeId;
-        g.nodes.push(key.clone());
-        g.intern.insert(key, id);
-        Ok(id)
+    }
+
+    /// The locked arena, refusing an output id it does not hold (the DCE pass indexes it unchecked).
+    fn holding(&self, outputs: &[NodeId]) -> Result<MutexGuard<'_, Inner>, BadNodeId> {
+        let g = self.lock();
+        match outputs.iter().find(|&&o| o >= g.nodes.len() as NodeId) {
+            Some(&bad) => Err(BadNodeId(bad)),
+            None => Ok(g),
+        }
     }
 
     #[allow(
@@ -137,7 +168,7 @@ impl GraphStore {
         params: ParamMap,
     ) -> Result<NodeId, BadNodeId> {
         self.intern(NodeKey::External {
-            descriptor,
+            descriptor: Box::new(descriptor),
             params,
             inputs,
         })
@@ -256,8 +287,17 @@ impl GraphStore {
         engine: &dyn RewriteEngine,
         mode: optimizer::FusionMode,
     ) -> (Self, ReductionReport) {
-        let (nodes, outputs) = self.snapshot();
-        Self::from_reduced(optimizer::reduce_with_mode(&nodes, &outputs, engine, mode))
+        // the lock spans only DCE, the one pass that reads the arena, never the engine run
+        let (reachable, input_nodes) = {
+            let g = self.lock();
+            (optimizer::reachable(&g.nodes, &g.outputs), g.nodes.len())
+        };
+        Self::from_reduced(optimizer::reduce_reachable(
+            reachable,
+            input_nodes,
+            engine,
+            mode,
+        ))
     }
 
     /// `reduce_with` against an EXPLICIT output set — the compile request's — ignoring stored
@@ -269,9 +309,15 @@ impl GraphStore {
         engine: &dyn RewriteEngine,
         mode: optimizer::FusionMode,
     ) -> Result<(Self, ReductionReport), BadNodeId> {
-        let nodes = self.arena_holding(outputs)?;
-        Ok(Self::from_reduced(optimizer::reduce_with_mode(
-            &nodes, outputs, engine, mode,
+        let (reachable, input_nodes) = {
+            let g = self.holding(outputs)?;
+            (optimizer::reachable(&g.nodes, outputs), g.nodes.len())
+        };
+        Ok(Self::from_reduced(optimizer::reduce_reachable(
+            reachable,
+            input_nodes,
+            engine,
+            mode,
         )))
     }
 
@@ -279,8 +325,8 @@ impl GraphStore {
     /// a fresh store marked with `outputs`, whose `node_map` sends each kept id to
     /// `(cone id, None)`.
     pub(crate) fn cone(&self, outputs: &[NodeId]) -> Result<Self, BadNodeId> {
-        let nodes = self.arena_holding(outputs)?;
-        let (kept, outs, remap) = optimizer::dead_code_elimination(&nodes, outputs, None);
+        let (kept, outs, remap) =
+            optimizer::dead_code_elimination(&self.holding(outputs)?.nodes, outputs, None);
         let reduced = optimizer::Reduced {
             nodes: kept,
             outputs: outs.into_iter().map(|o| o as NodeId).collect(),
@@ -291,15 +337,6 @@ impl GraphStore {
                 .collect(),
         };
         Ok(Self::from_reduced(reduced).0)
-    }
-
-    /// The arena, refusing an output id it does not hold (the DCE pass indexes it unchecked).
-    fn arena_holding(&self, outputs: &[NodeId]) -> Result<Vec<NodeKey>, BadNodeId> {
-        let nodes = { self.lock().nodes.clone() };
-        match outputs.iter().find(|&&o| o >= nodes.len() as NodeId) {
-            Some(&bad) => Err(BadNodeId(bad)),
-            None => Ok(nodes),
-        }
     }
 
     /// One-shot incremental reduction of the current graph — same result as `reduce`. For genuine
@@ -345,6 +382,126 @@ fn escape(s: &str) -> String {
 )]
 mod tests {
     use super::*;
+    use crate::optimizer::{EggEngine, EngineGraph, FusionMode};
+    use crate::param::ParamValue::Int;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    /// Counts this thread's live heap bytes and their high-water mark, so a test can bound what
+    /// one call holds.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+            static PEAK: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+
+        #[global_allocator]
+        static ALLOC: Counting = Counting;
+
+        fn track(size: usize, sign: isize) {
+            let delta = sign * isize::try_from(size).unwrap_or(isize::MAX);
+            // `try_with`: an allocation during thread teardown finds the counters already gone
+            let _ = LIVE.try_with(|live| {
+                live.set(live.get() + delta);
+                let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+            });
+        }
+
+        // SAFETY: each method forwards its arguments unchanged to `System`, whose contract is the
+        // caller's, and only counts bytes besides.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    track(layout.size(), 1);
+                }
+                p
+            }
+
+            unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+                // SAFETY: `p` came from `alloc` above, so from `System`, with this `layout`.
+                unsafe { System.dealloc(p, layout) };
+                track(layout.size(), -1);
+            }
+        }
+
+        /// The most bytes `f` held at once beyond what was live when it started.
+        pub(super) fn peak_during<R>(f: impl FnOnce() -> R) -> usize {
+            let base = LIVE.with(Cell::get);
+            PEAK.with(|p| p.set(base));
+            drop(f());
+            usize::try_from(PEAK.with(Cell::get) - base).unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn reducing_a_small_cone_does_not_copy_the_arena() {
+        let dead = 20_000;
+        let s = GraphStore::new();
+        for i in 0..dead {
+            s.add_source(format!("dead{i}"), pm(vec![("i", Int(i))]));
+        }
+        let src = s.add_source("events".into(), pm(vec![]));
+        let out = s.add_op("pt".into(), vec![src], pm(vec![])).unwrap();
+        s.mark_output(out).unwrap();
+        // a copy of the arena is at least `dead` keys; the per-input-node maps are a fraction of one
+        let bound = usize::try_from(dead).unwrap() * std::mem::size_of::<NodeKey>();
+        let engine = EggEngine::default();
+        let peaks = [
+            heap::peak_during(|| s.reduce_with(&engine, FusionMode::SingleUse)),
+            heap::peak_during(|| s.reduce_with_outputs(&[out], &engine, FusionMode::SingleUse)),
+            heap::peak_during(|| s.cone(&[out])),
+        ];
+        assert!(peaks.iter().all(|&p| p < bound), "{peaks:?} vs {bound}");
+    }
+
+    /// Asks another thread for the store's node count while the engine runs.
+    struct LockProbe(Arc<GraphStore>);
+
+    impl RewriteEngine for LockProbe {
+        fn canonicalize(&self, graph: &EngineGraph) -> (EngineGraph, Vec<usize>) {
+            let (tx, rx) = mpsc::channel();
+            let store = Arc::clone(&self.0);
+            std::thread::spawn(move || tx.send(store.node_count()));
+            assert!(
+                rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                "the store stayed locked across the engine run"
+            );
+            EggEngine::default().canonicalize(graph)
+        }
+    }
+
+    #[test]
+    fn the_engine_runs_without_the_store_lock() {
+        let s = Arc::new(GraphStore::new());
+        let src = s.add_source("events".into(), pm(vec![]));
+        let out = s.add_op("pt".into(), vec![src], pm(vec![])).unwrap();
+        s.mark_output(out).unwrap();
+        let probe = LockProbe(Arc::clone(&s));
+        s.reduce_with(&probe, FusionMode::SingleUse);
+        s.reduce_with_outputs(&[out], &probe, FusionMode::SingleUse)
+            .unwrap();
+    }
+
+    #[test]
+    fn each_key_is_stored_once_in_a_slot_without_the_descriptor() {
+        let n = 1000;
+        let s = GraphStore::new();
+        for i in 0..n {
+            s.add_source(format!("s{i}"), pm(vec![]));
+        }
+        // the intern table holds an id per node, not a second copy of its key
+        let table = s.lock().intern.allocation_size();
+        assert!(table <= n * 32, "{table} bytes for {n} ids");
+        // the payload descriptor, the largest field, sits behind a pointer
+        assert!(std::mem::size_of::<NodeKey>() <= 96);
+    }
 
     fn pm(entries: Vec<(&str, crate::param::ParamValue)>) -> ParamMap {
         ParamMap::new(

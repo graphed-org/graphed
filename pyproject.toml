@@ -222,7 +222,7 @@ module = [
   "m68_services_fixtures", "m68c_services_harness", "m69b_opt_fixtures", "m71_check_fixtures",
   "m71_triton_fixtures", "m71a_awkward_fixtures", "m71a_numpy_fixtures", "m71b_fixtures",
   "m71c_fixtures", "m72_awkward_fixtures", "m72_multiout_fixtures", "m74_helpers",
-  "shuffle_analyses", "shuffle_backends", "test_fsspec_store", "test_remote_crossprocess",
+  "shuffle_analyses", "shuffle_backends", "test_chunks_match_whole", "test_fsspec_store", "test_remote_crossprocess",
   "test_remote_resume", "test_store_determinism", "test_url_store_seam", "test_vary_stacking",
   "toy", "vary_ctx_fixtures", "vary_fixtures",
 ]

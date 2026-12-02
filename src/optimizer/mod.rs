@@ -65,21 +65,26 @@ pub(crate) struct Reduced {
 /// Run the full reduction with an explicit fusion mode (see [`FusionMode`]). `nodes` is the
 /// interned arena (topological by id); `outputs` are marked output ids. Returns reduced `NodeKey`s
 /// whose inputs reference indices *within the returned list*.
+#[cfg(test)]
 pub(crate) fn reduce_with_mode(
     nodes: &[NodeKey],
     outputs: &[NodeId],
     engine: &dyn RewriteEngine,
     mode: FusionMode,
 ) -> Reduced {
-    reduce_oriented(nodes, outputs, Some(&symmetric_swaps(nodes)), engine, mode)
+    reduce_reachable(reachable(nodes, outputs), nodes.len(), engine, mode)
 }
 
-/// `reduce_with_mode` over an arena whose symmetric ops `swap` orients; `None` for an arena that
+/// Pass 1, DCE: the nodes reachable from `outputs`, symmetric operands in canonical order.
+pub(crate) fn reachable(
+    nodes: &[NodeKey],
+    outputs: &[NodeId],
+) -> (Vec<NodeKey>, Vec<usize>, Vec<usize>) {
+    dead_code_elimination(nodes, outputs, Some(&symmetric_swaps(nodes)))
+}
+
+/// The full reduction over an arena whose symmetric ops `swap` orients; `None` for an arena that
 /// is already oriented (the incremental reducer's canonical arena).
-#[allow(
-    clippy::indexing_slicing,
-    reason = "each pass's remap is total over the graph the previous pass produced"
-)]
 pub(crate) fn reduce_oriented(
     nodes: &[NodeKey],
     outputs: &[NodeId],
@@ -87,27 +92,50 @@ pub(crate) fn reduce_oriented(
     engine: &dyn RewriteEngine,
     mode: FusionMode,
 ) -> Reduced {
-    // 1. DCE — keep only nodes reachable from the outputs, symmetric operands in canonical order.
-    let (reachable_keys, reachable_outputs, dce_map) = dead_code_elimination(nodes, outputs, swap);
+    reduce_reachable(
+        dead_code_elimination(nodes, outputs, swap),
+        nodes.len(),
+        engine,
+        mode,
+    )
+}
 
+/// Passes 2–4 over pass 1's output (`dead_code_elimination` of an arena of `input_nodes` nodes);
+/// none of them reads the arena.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "each pass's remap is total over the graph the previous pass produced"
+)]
+pub(crate) fn reduce_reachable(
+    (reachable_keys, reachable_outputs, dce_map): (Vec<NodeKey>, Vec<usize>, Vec<usize>),
+    input_nodes: usize,
+    engine: &dyn RewriteEngine,
+    mode: FusionMode,
+) -> Reduced {
     // operator-token -> a NodeKey template, for reconstructing boundary nodes after canonicalization
     let mut templates: HashMap<String, NodeKey> = HashMap::new();
     for key in &reachable_keys {
         templates.entry(key.token()).or_insert_with(|| key.clone());
     }
+    let reachable_nodes = reachable_keys.len();
 
-    // 2. canonicalize via the engine (equality saturation behind RewriteEngine).
+    // 2. canonicalize via the engine (equality saturation behind RewriteEngine). Each pass's input
+    // is dropped once the next pass has its output, so no two passes' graphs are alive beside it.
     let eg = to_engine_graph(&reachable_keys, &reachable_outputs);
+    drop(reachable_keys);
     let (canonical, canon_map) = engine.canonicalize(&eg);
+    drop(eg);
 
     // 3. CSE — hash-cons identical (token, inputs) nodes (a plain pass, not the engine).
     let (deduped, cse_map) = cse(&canonical);
+    drop(canonical);
 
     // 4. stage fusion + rebuild.
     let (mut out, landing) = stage_fusion(&deduped, &templates, mode);
-    out.report.input_nodes = nodes.len();
-    out.report.reachable_nodes = reachable_keys.len();
+    out.report.input_nodes = input_nodes;
+    out.report.reachable_nodes = reachable_nodes;
     out.report.canonical_nodes = deduped.nodes.len();
+    drop(deduped);
     // §8.2(i): compose the four re-indexings each pass already computed. Read-only data the
     // reducer produced anyway — no pass changes what it emits (§3.1).
     out.node_map = dce_map
@@ -402,7 +430,7 @@ fn stage_fusion(
                 reduced_nodes,
                 boundary_nodes,
             },
-            // composed by `reduce_with_mode`, which holds the other three passes' remaps
+            // composed by `reduce_reachable`, which holds the other three passes' remaps
             node_map: Vec::new(),
         },
         landing,
