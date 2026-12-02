@@ -171,10 +171,19 @@ def test_aggregate_write_lands_each_part_on_the_url_filesystem(url_root: str, cw
     expected = [f"{url_root}/out/{n}" for n in tasks_names()]
     assert named == [[p] for p in expected]
     assert reported == expected
-    assert [(p, True) for p in expected] == CALLS
+    names = tasks_names()
+    assert len(CALLS) == len(expected)
+    for (path, parent_existed), name in zip(CALLS, names, strict=True):
+        # the codec writes on the URL filesystem under the destination, by the part's name
+        assert path.startswith(f"{url_root}/out/") and path.endswith(f"/{name}")
+        assert parent_existed
     for p, (uri, step) in zip(expected, [(u, s) for u in FILES for s in range(2)], strict=True):
         assert read_url(p) == (chunk_of(Partition.blind(uri, "t", step, 2)) * 2.0).tolist()
     assert os.listdir(cwd) == []
+    from fsspec.core import url_to_fs  # noqa: PLC0415
+
+    fs, out = url_to_fs(f"{url_root}/out")
+    assert sorted(p.removeprefix(f"{out}/") for p in fs.find(out)) == sorted(names)
 
 
 def test_two_writes_of_one_url_part_are_refused_and_distinct_ones_run(

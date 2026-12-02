@@ -1,0 +1,6 @@
+.. under: 0.0.12 (unreleased)
+
+* ``aggregate_plan(writes=)`` writes each part as soon as its values are computed, so a task holds
+  one part's array at a time; a part is written under a per-attempt ``.graphed-staging-*``
+  directory of its destination and takes its final name only once the task, ``reduce`` included,
+  has succeeded (#343).

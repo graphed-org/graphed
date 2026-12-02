@@ -322,6 +322,8 @@ def evaluate_ir(
     given: Mapping[int, object] | None = None,
     chunked: bool = False,
     partition: Callable[[], graphed.core.Partition] | None = None,
+    sinks: Sequence[tuple[Sequence[int], Callable[[list[object]], None]]] = (),
+    kept: int | None = None,
 ) -> list[object]:
     """Evaluate a compiled (reduced) IR.
 
@@ -343,6 +345,10 @@ def evaluate_ir(
 
     ``partition`` returns the input partition the sources are a chunk of, for an External recorded
     with ``partition=True``; one evaluated without it refuses.
+
+    ``sinks`` are ``(output positions, fn)`` pairs: ``fn`` gets those outputs' values as soon as
+    all are computed, as a consumer the evaluation order schedules. ``kept`` returns only the first
+    ``kept`` outputs, so an output only sinks read is released after its last sink.
     """
     partition = None if partition is None else cache(partition)  # one resolve however many ask
     blob = compiled.ir if isinstance(compiled, CompiledGraph) else compiled
@@ -357,15 +363,22 @@ def evaluate_ir(
         if cone is None
         else {nid for nid in range(len(nodes)) if nid not in cone} | set(given or ())
     )
+    returned = wanted if kept is None else wanted[:kept]
     inputs = [() if nid in skipped else nd["inputs"] for nid, nd in enumerate(nodes)]
+    inputs += [[wanted[at] for at in at_outputs] for at_outputs, _ in sinks]
     order = _evaluation_order(inputs)
-    last = _last_consumers([inputs[nid] for nid in order], keep=set(wanted))
+    last = _last_consumers([inputs[nid] for nid in order], keep=set(returned))
     release = {order[at]: done for at, done in last.items()}
     vals: list[object] = [None] * len(nodes)
-    stages_left = sum(nodes[nid]["kind"] == "stage" for nid in order if nid not in skipped)
+    stages_left = sum(nd["kind"] == "stage" for nid, nd in enumerate(nodes) if nid not in skipped)
     if not stages_left:
         del store
     for nid in order:
+        if nid >= len(nodes):
+            sinks[nid - len(nodes)][1]([vals[i] for i in inputs[nid]])
+            for i in release.get(nid, ()):
+                vals[i] = None
+            continue
         nd = nodes[nid]
         if nid in skipped:
             vals[nid] = None if given is None else given.get(nid)
@@ -403,7 +416,7 @@ def evaluate_ir(
         del ins
         for i in release.get(nid, ()):
             vals[i] = None
-    return [vals[o] for o in wanted]
+    return [vals[o] for o in returned]
 
 
 def _rows_aligned(backend: Backend) -> Callable[..., object]:
