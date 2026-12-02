@@ -58,10 +58,12 @@ from .execute import (
     Frame,
     Key,
     OnFailure,
+    PackedFrames,
     _compile_cone,
     compile_ir,
     evaluate_ir,
     external_key,
+    ir_nodes,
     node_key,
     refuse_chunk_partials,
     resolved_partition,
@@ -236,7 +238,7 @@ class _PartitionReduce(Generic[V]):
     variation_labels: tuple[Any, ...] | None = None
     #: §8.2(i)'s frames re-keyed onto the shipped IR, one per key: what lets EVERY raw worker
     #: failure point at the user's line, labelled or not.
-    frames: tuple[tuple[Key, Frame], ...] = ()
+    frames: PackedFrames | tuple[tuple[Key, Frame], ...] = ()
     #: `aggregate_plan(store=)`: the checkpoint root each task captures its input and partial into,
     #: for `graphed.debug.replay`. The input is the chunk as read: buffers a projected read skipped
     #: stay unread placeholders.
@@ -447,7 +449,7 @@ def _type_string(value: object, limit: int = 200) -> str:
 
 
 def attribute_failures(
-    frames: Sequence[tuple[Key, Frame]],
+    frames: PackedFrames | Sequence[tuple[Key, Frame]],
     partition: str | Callable[[], str],
     variation_labels: Sequence[Any] | None = None,
     opt_level: int = 1,
@@ -460,8 +462,7 @@ def attribute_failures(
     ``partition`` may be a callable, so a task pays for its label only when it fails.
     """
     entries = dict(variation_labels or ())
-    by_key = dict(frames)
-    if not entries and not by_key:
+    if not entries and not frames:
         return None
 
     def attribute(
@@ -477,7 +478,7 @@ def attribute_failures(
         if entry is not None:
             labels, frame = entry
         else:
-            frame = by_key.get(key)
+            frame = dict(frames).get(key)  # decoded only here: a task that never fails never pays
             if frame is None:
                 return None
             labels = ()
@@ -512,7 +513,9 @@ def _slot_of(compiled: CompiledGraph) -> Callable[[Array], int]:
 
 
 def external_evaluators(
-    session: Session, compiled: CompiledGraph
+    session: Session,
+    compiled: CompiledGraph,
+    nodes: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Callable[..., object]]:
     """Return every External surviving in the compiled IR, keyed by :func:`external_key`.
 
@@ -538,7 +541,7 @@ def external_evaluators(
         if nid in externals
     }
     wired: dict[str, Callable[..., object]] = {}
-    for node in GraphStore.deserialize(bytes(compiled.ir)).nodes():
+    for node in ir_nodes(compiled) if nodes is None else nodes:
         mine = own.get(node["id"])
         if mine is not None:
             shared = wired.setdefault(external_key(node), mine)
@@ -565,7 +568,9 @@ def overriding(
 
 
 def shipped_evaluators(
-    session: Session, compiled: CompiledGraph
+    session: Session,
+    compiled: CompiledGraph,
+    nodes: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[tuple[str, Callable[..., object]], ...]:
     """Return :func:`external_evaluators` for a plan runners pickle with stdlib pickle.
 
@@ -579,7 +584,9 @@ def shipped_evaluators(
             return replace(fn, fn=ship(fn.fn))
         return shipped.setdefault(id(fn), by_value(fn))
 
-    return tuple((key, ship(fn)) for key, fn in external_evaluators(session, compiled).items())
+    return tuple(
+        (key, ship(fn)) for key, fn in external_evaluators(session, compiled, nodes).items()
+    )
 
 
 def plan_services(
@@ -589,7 +596,7 @@ def plan_services(
 
     The session's specs its External nodes name, plus ``names``.
     """
-    return referenced_services(session, GraphStore.deserialize(bytes(compiled.ir)).nodes(), names)
+    return referenced_services(session, ir_nodes(compiled), names)
 
 
 def _max(a: Any, b: Any) -> Any:
@@ -872,8 +879,9 @@ def aggregate_plan(
     arrays = _planned_arrays(outputs, writes, store=store, opt_level=opt_level)
     session = arrays[0].session
     compiled = _compile_at(opt_level, session, arrays)
+    nodes = ir_nodes(compiled)  # one decode for every check below; none reads stage members
     partitioned = _partitioned(arrays)
-    over_join = len(partitioned) == 2 and _has_join(compiled)
+    over_join = len(partitioned) == 2 and _has_join(nodes)
     if over_join:
         for name, given in (
             ("partitions", partitions),
@@ -890,7 +898,7 @@ def aggregate_plan(
         nid, data = _one_source(session, outputs, writes, partitioned)
     slot = _slot_of(compiled)
     written = {compiled.correspondence.node_map[w.array.node_id][0] for w in writes}
-    refuse_chunk_partials(compiled, as_outputs=written)
+    refuse_chunk_partials(compiled, as_outputs=written, nodes=nodes)
     if reduce is None or combine is None or empty is None:
         folded = _folded(outputs)
         reduce, combine, empty = folded.reduce, folded.combine, folded.empty
@@ -924,7 +932,7 @@ def aggregate_plan(
     # corrections alike); an explicit `externals=` (keyed by `external_key`) overrides the
     # auto-wired evaluator.
     wired = overriding(
-        dict(shipped_evaluators(session, compiled)),
+        dict(shipped_evaluators(session, compiled, nodes)),
         {key: by_value(fn) for key, fn in (externals or {}).items()},
     )
     read = arrays if read_by is None else read_by
@@ -939,7 +947,7 @@ def aggregate_plan(
         externals=tuple(wired.items()),
         reduce=by_value(reduce),
         variation_labels=None if on_compiled is None else on_compiled(compiled),
-        frames=compiled.correspondence.frames,
+        frames=PackedFrames.pack(compiled.correspondence.frames),
         store=None if store is None else os.fspath(store),
         storage_options=tuple((storage_options or {}).items()),
         writes=tuple(_shipped(w, slot) for w in writes),
@@ -954,7 +962,7 @@ def aggregate_plan(
         combine=WarnedCombine(_adopting(by_value(combine), factory)),
         empty=_adopting(by_value(empty), factory),
         tasks=tasks,
-        services=plan_services(session, compiled, services),
+        services=referenced_services(session, nodes, services),
         finalize=WarnedFinalize(None if finalize is None else by_value(finalize)),
     )
 
@@ -1013,8 +1021,8 @@ def _partitioned(arrays: Sequence[Array]) -> dict[int, PartitionedSource]:
     return {nid: d for nid, d in sources_read(arrays).items() if isinstance(d, PartitionedSource)}
 
 
-def _has_join(compiled: CompiledGraph) -> bool:
-    return any(n["kind"] == "join" for n in GraphStore.deserialize(bytes(compiled.ir)).nodes())
+def _has_join(nodes: Sequence[Mapping[str, Any]]) -> bool:
+    return any(n["kind"] == "join" for n in nodes)
 
 
 def _one_source(

@@ -967,7 +967,7 @@ class Session:
             names = sorted(
                 {self._source_names[n] for i in ids for n in self._reachable_sources(i)}
             )
-            kinds = {node["kind"] for node in self._store.cone(outputs=ids).nodes()}
+            kinds = {node["kind"] for node in self._store.cone(outputs=ids).nodes(members=False)}
         if len(names) > 1:
             raise GraphedTypeError(
                 op, prov, f"partition=True reads one source's partition; its inputs read {names}"
