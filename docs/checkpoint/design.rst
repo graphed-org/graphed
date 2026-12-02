@@ -14,7 +14,9 @@ Why re-running is a lookup
 
 Work is filed by *what it computes*, never by when or where it ran. The key for one unit of work
 is a SHA-256 over three things: the recorded analysis, the processing function, and the partition.
-That is the whole of :meth:`~graphed.core.DurablePlan.task_id`, and two properties fall out of it.
+The runners hash the processing function the way a worker runs it, less what its
+``checkpoint_ignore`` names (the source lines a traceback reads), so moving a comment keeps every
+key. Two properties fall out of it.
 
 **Resume needs no protocol.** On a fresh run every key is missing from the store, so everything
 executes and each result is written as it completes. After a crash, the same plan produces the
@@ -585,10 +587,9 @@ worker thread writes its own journal under it. A worker that cannot reach it rai
 unchanged. ``reused`` on the returned process (on each stage's, for a ``DurablePlanV2``) counts the
 tasks the store held, and the same count is logged at INFO on ``graphed.checkpoint``.
 
-``run_resumable`` keys a task by the process's spec, not by what a worker runs, and
-``run_shuffle_resumable`` takes ``resumable``'s key under its own salt, so a store written by
-either is not reused by ``resumable`` or the reverse: every task
-runs again, as on an empty store, and a warning says none was reused. Pick one for a given store.
+``run_resumable`` and ``run_shuffle_resumable`` take ``resumable``'s key, each under its own salt,
+so a store written by one of the three is not reused by another: every task runs again, as on an
+empty store, and a warning says none was reused. Pick one for a given store.
 
 **What the key sees.** The key is what a worker runs, pickled the way cloudpickle ships it, with
 only what carries no value removed: line numbers and file names, cloudpickle's per-process ids,

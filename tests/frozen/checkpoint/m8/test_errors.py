@@ -12,6 +12,7 @@ import analyses
 import numpy as np
 
 from graphed.checkpoint import (
+    PickleCodec,
     Quarantine,
     RetryElsewhere,
     RetryN,
@@ -19,6 +20,7 @@ from graphed.checkpoint import (
     Store,
     run_resumable,
 )
+from graphed.checkpoint.resume import _task_ids
 
 
 def test_injected_failure_lands_in_dead_letter_with_reproducible_descriptor(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -32,10 +34,11 @@ def test_injected_failure_lands_in_dead_letter_with_reproducible_descriptor(tmp_
     assert dl["stage_error"]["op"] == "jet_pt"
     assert dl["stage_error"]["user_file"] == "analysis.py"
     assert dl["stage_error"]["user_line"] == 42
-    # reproducible: the recorded task_id is exactly the plan's content-addressed id for that
-    # partition
-    poison = next(p for p in plan.partitions if p.entry_start == 1000)
-    assert dl["task_id"] == plan.task_id(poison)
+    # reproducible: the recorded task_id is exactly the key run_resumable gives that partition
+    ids = _task_ids(plan, PickleCodec(), "run_resumable")[1][0]
+    assert dl["task_id"] == next(
+        tid for p, tid in zip(plan.partitions, ids, strict=True) if p.entry_start == 1000
+    )
 
 
 def test_dead_lettered_partition_does_not_corrupt_the_rest(tmp_path) -> None:  # type: ignore[no-untyped-def]

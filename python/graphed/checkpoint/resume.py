@@ -784,6 +784,8 @@ def _task_ids(
             )
         return processes, ids
     (process,) = processes
+    # keyed alone first so an unpicklable codec is named, not blamed on the process
+    _keyed(codec, lambda: f"the codec {reprlib.repr(codec)}")
     if isinstance(plan, DurablePlan):
         ident = _sha256_hex(plan.ir, _keyed((process, codec, behaviors), _of(process)))
         return processes, [[_task_id(ident, salt, p) for p in plan.partitions]]

@@ -91,10 +91,14 @@ def run_resumable(
     ``error_budget`` stops the run once the number of dead-lettered partitions exceeds it.
 
     The store's environment record is checked as :func:`graphed.checkpoint.resumable` checks it
-    (salt ``""``), with ``accept_environment``.
+    (salt ``""``), with ``accept_environment``. A task is journaled and dead-lettered under the key
+    :func:`~graphed.checkpoint.resumable` gives it, under this runner's own salt, and a plan
+    ``resumable`` refuses (an already-resumable process, ``services`` whose process does not
+    declare ``checkpointable``, a process or ``codec`` that cannot be keyed) is refused with
+    ``TypeError`` before any store I/O.
     """
     codec = codec or PickleCodec()
-    process = plan.process.resolve()
+    (process,), (keys,) = _task_ids(plan, codec, "run_resumable")
     combine = plan.combine.resolve()
     empty = plan.empty.resolve()
     if error_budget is None:
@@ -104,15 +108,14 @@ def run_resumable(
     store = as_store(store, storage_options)
     completed = store.completed()
     check_environment(store, completed, "", accept_environment)
-    warn_unreused(store, completed, plan, map(plan.task_id, plan.partitions))
+    warn_unreused(store, completed, plan, keys)
     report = ResumeReport()
     committed = 0  # tasks committed (executed) during THIS invocation, for the kill simulation
     # folded in task order as produced, the grouping functools.reduce gives, holding one partial
     acc: Any = None
     folded = False
 
-    for part in plan.partitions:
-        tid = plan.task_id(part)
+    for part, tid in zip(plan.partitions, keys, strict=True):
         value = _stored_partial(store, completed.get(tid), codec)
         if value is not _NOT_STORED:
             acc, folded = (combine(acc, value) if folded else value), True
