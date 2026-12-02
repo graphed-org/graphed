@@ -19,6 +19,8 @@ pyo3 = { version = "0.29" }
 # Equality-saturation engine for the M4 optimizer (kept entirely behind the RewriteEngine trait).
 # >=0.10: parent lists hold ids, so a k-ary fan-in stays linear
 egg = "0.11"
+# the intern table: ids hashed and compared through the arena, so each key is stored once
+hashbrown = { version = "0.15", default-features = false }
 
 # loom model-checks the locking discipline; only pulled in under `--cfg loom`.
 [target.'cfg(loom)'.dependencies]
