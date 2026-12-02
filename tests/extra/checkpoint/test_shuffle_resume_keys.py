@@ -48,8 +48,7 @@ def _identities(plan: DurablePlanV2) -> list[bytes]:
 
 
 def _level_9(frames: Any) -> graphed.execute.PackedFrames:
-    frames = tuple(frames)
-    return graphed.execute.PackedFrames(zlib.compress(pickle.dumps(frames, protocol=5), 9))
+    return graphed.execute.PackedFrames(zlib.compress(pickle.dumps(tuple(frames), protocol=5), 9))
 
 
 @pytest.mark.parametrize("change", ["comment line", "compression level"])
