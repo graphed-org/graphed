@@ -180,11 +180,14 @@ def _paired_by_chunk(
     )
 
 
-def _partition_fed(session: Session, arrays: Sequence[Array]) -> frozenset[int]:
-    """Return the sources ``arrays`` read through a function that reads its input partition."""
-    readers = _downstream(
-        session._reached(arrays), lambda _, nd: wants_partition(nd.get("params") or {})
-    )
+def _partition_fed(
+    session: Session, arrays: Sequence[Array], nodes: Sequence[tuple[int, Mapping[str, Any]]]
+) -> frozenset[int]:
+    """Return the sources ``arrays`` read through a function reading its input partition.
+
+    ``nodes`` is ``session._reached(arrays)``.
+    """
+    readers = _downstream(nodes, lambda _, nd: wants_partition(nd.get("params") or {}))
     return frozenset[int]().union(
         *(session.reachable_sources(a.node_id) for a in arrays if a.node_id in readers)
     )
@@ -280,8 +283,9 @@ def _first_entries(
     exhausted = True
     held = entries
     first: Callable[[], Partition] | None = None
-    paired = cache(lambda: _paired_by_chunk(session, session._reached(arrays)))
-    fed = cache(lambda: _partition_fed(session, arrays))
+    reached = cache(lambda: session._reached(arrays))
+    paired = cache(lambda: _paired_by_chunk(session, reached()))
+    fed = cache(lambda: _partition_fed(session, arrays, reached()))
     resources = LocalResources()
     try:
         for nid, data in sources_read(arrays).items():
@@ -638,7 +642,8 @@ def _sample_of(entries: int | None, partition: Partition | None) -> _Sample | No
             nid, chunk, label, part = _partition_chunk(arrays, partition)
             last.append(label)
             # another source is read whole, so a partition=True function over it has no partition
-            return {nid: chunk()}, part if _partition_fed(session, arrays) <= {nid} else None
+            fed = _partition_fed(session, arrays, session._reached(arrays))
+            return {nid: chunk()}, part if fed <= {nid} else None
 
         return _Sample(reads, lambda: last[-1](), chunked=True)
     return None if entries is None else _first_sample(entries, "materialize")

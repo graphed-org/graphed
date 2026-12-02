@@ -868,12 +868,11 @@ class Session:
             site = self._sites[node_id] = Site(prov, reads)
         elif isinstance(held, dict):
             site = held.setdefault(key_of, Site(prov, reads))
-        elif (held.provenance.filename, held.provenance.lineno, held.reads) == key_of:
-            site = held
         else:
-            site = Site(prov, reads)
             first = (held.provenance.filename, held.provenance.lineno, held.reads)
-            self._sites[node_id] = {first: held, key_of: site}
+            site = held if first == key_of else Site(prov, reads)
+            if site is not held:
+                self._sites[node_id] = {first: held, key_of: site}
         self._step_reducer()
         return self._wrap(node_id, site, inputs)
 
