@@ -82,7 +82,8 @@ class PartWrite:
     filesystem has one and a copy then a delete where it does not (an object store). If one move
     fails, the parts moved before it keep their final names; a retry writes the same names. A
     worker killed outright can leave a ``.graphed-staging-*`` directory behind, safe to delete
-    when no task writes there. A part is one file: a codec that writes a directory fails its task.
+    when no task writes there. A part is one file: a codec that writes a directory fails its
+    task, and one that writes other files beside its part loses them.
     """
 
     array: Array

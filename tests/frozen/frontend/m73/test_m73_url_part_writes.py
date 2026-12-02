@@ -180,11 +180,10 @@ def test_aggregate_write_lands_each_part_on_the_url_filesystem(url_root: str, cw
     for p, (uri, step) in zip(expected, [(u, s) for u in FILES for s in range(2)], strict=True):
         assert read_url(p) == (chunk_of(Partition.blind(uri, "t", step, 2)) * 2.0).tolist()
     assert os.listdir(cwd) == []
-    import fsspec  # noqa: PLC0415
+    from fsspec.core import url_to_fs  # noqa: PLC0415
 
-    fs = fsspec.filesystem("memory")
-    out = fs._strip_protocol(f"{url_root}/out") + "/"
-    assert sorted(p.removeprefix(out) for p in fs.find(f"{url_root}/out")) == sorted(names)
+    fs, out = url_to_fs(f"{url_root}/out")
+    assert sorted(p.removeprefix(f"{out}/") for p in fs.find(out)) == sorted(names)
 
 
 def test_two_writes_of_one_url_part_are_refused_and_distinct_ones_run(

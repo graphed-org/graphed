@@ -1,7 +1,7 @@
 # Test Dispute — m73 pins the codec's path argument to the part's final path
 
 **Filed by:** drive-hdna-mem (implementer, streaming part writes), 2026-11-22.
-**Status:** RESOLVED — owner ruled 2026-12-02: "the refreezes are authorized since these findings are based on real runs with actual data." Correction applied by drive-hdna-mem under that authorization; re-frozen as `freeze-m73-fixup4` on the merge commit.
+**Status:** RESOLVED — owner ruled 2026-12-02: "the refreezes are authorized since these findings are based on real runs with actual data." Correction applied by drive-hdna-mem under that authorization; re-frozen as `freeze-m73-fixup4` on the PR's merge commit into main.
 
 ## The test
 

@@ -837,7 +837,8 @@ def aggregate_plan(
 
     ``writes`` (:class:`~graphed.write.PartWrite`) write one part per task from the same read and
     evaluation: ``reduce`` then receives the outputs' values as without writes, followed by one
-    part path per write. ``outputs`` may be empty when ``writes`` is not.
+    part path per write; the part moves to that path only after ``reduce`` returns, so ``reduce``
+    must not open it. ``outputs`` may be empty when ``writes`` is not.
 
     ``reduce`` receives one value per output passed, in the order passed, at every level: outputs
     that compile to one node (the same Array twice, or ``x + y`` and ``y + x``) are evaluated
