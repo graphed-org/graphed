@@ -31,7 +31,7 @@ from graphed.services import require_bound
 
 from .codec import Codec, PickleCodec
 from .errors import dead_letter_descriptor
-from .resume import _partition_tag, as_store, check_environment, warn_unreused
+from .resume import _partition_tag, _task_ids, as_store, check_environment, warn_unreused
 from .retry import RetryPolicy
 from .store import CheckpointStore
 
@@ -218,9 +218,10 @@ def run_shuffle_resumable(
 
     The phases are map-write -> gather; already-journaled blocks are skipped (the kill/resume
     pattern of :func:`run_resumable`, extended to two stages). Each block is content-addressed by
-    its V2 ``task_id`` and journaled with its ``stage`` and ``deps``, the hash of one blob listing
-    its upstream input block hashes (shared by the stage's records, so a record stays
-    constant-size); a stage's tasks receive the payloads of the stages it depends on as ``inputs``.
+    the key :func:`~graphed.checkpoint.resumable` gives it, under this runner's own salt, and
+    journaled with its ``stage`` and ``deps``, the hash of one blob listing its upstream input
+    block hashes (shared by the stage's records, so a record stays constant-size); a stage's
+    tasks receive the payloads of the stages it depends on as ``inputs``.
     A crash at any point resumes from the last durable block, and the result (the tuple of
     gather-block hashes) is byte-identical to an uninterrupted run.
 
@@ -233,8 +234,10 @@ def run_shuffle_resumable(
     store = as_store(store, storage_options)
     completed = store.completed()
     check_environment(store, completed, "", accept_environment)
-    ids = (plan.task_id(si, task) for si, stage in enumerate(plan.stages) for task in stage.tasks)
-    warn_unreused(store, completed, plan, ids)
+    # the key `resumable` journals under, so a block's id ignores what `checkpoint_ignore` names;
+    # its own salt keeps this runner's raw blocks apart from `resumable`'s codec-encoded ones
+    _, keys = _task_ids(plan, PickleCodec(), "run_shuffle_resumable")
+    warn_unreused(store, completed, plan, (tid for stage_keys in keys for tid in stage_keys))
     report = ResumeReport()
     committed = 0
     # stage index -> its blocks' payloads (in task order)
@@ -248,8 +251,7 @@ def run_shuffle_resumable(
         deps: tuple[str, ...] | None = None
         this_payloads: list[bytes] = []
         this_hashes: list[str] = []
-        for task in stage.tasks:
-            tid = plan.task_id(si, task)
+        for task, tid in zip(stage.tasks, keys[si], strict=True):
             entry = completed.get(tid)
             if entry is not None:
                 blob = store.get(entry.blob)
