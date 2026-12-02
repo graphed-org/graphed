@@ -94,7 +94,7 @@ def paths_of(values: list[object]) -> list[str]:
     return [v for v in values if isinstance(v, str)]
 
 
-def run(out: Path, codec: Any, reduce: Any = paths_of, raising: bool = False) -> list[str]:
+def run(out: Path | str, codec: Any, reduce: Any = paths_of, raising: bool = False) -> list[str]:
     session = Session(NumpyBackend())
     x: Array = session.source(
         "x", form=NumpyForm(np.dtype("float64"), shape=(None,)), data=Source()
@@ -188,9 +188,16 @@ def test_a_part_written_as_a_directory_fails_its_task(tmp_path: Path) -> None:
     assert os.listdir(tmp_path) == []
 
 
-def test_a_codec_that_writes_nothing_leaves_no_part(tmp_path: Path) -> None:
+@pytest.mark.parametrize("url", [False, True])
+def test_a_codec_that_writes_nothing_leaves_no_part(tmp_path: Path, url: bool) -> None:
     def codec(value: object, path: str, kv: Mapping[str, str] | None) -> None:
         pass
 
-    assert len(run(tmp_path, codec)) == 2 * N
-    assert os.listdir(tmp_path) == []
+    if not url:
+        assert len(run(tmp_path, codec)) == 2 * N
+        assert os.listdir(tmp_path) == []
+        return
+    fsspec = pytest.importorskip("fsspec")
+    out = f"memory://streamed-{tmp_path.name}/out"
+    assert len(run(out, codec)) == 2 * N
+    assert fsspec.filesystem("memory").find(out) == []
