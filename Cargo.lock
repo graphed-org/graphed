@@ -148,6 +148,7 @@ name = "graphed_core"
 version = "0.0.11"
 dependencies = [
  "egg",
+ "hashbrown 0.15.5",
  "loom",
  "pyo3",
 ]

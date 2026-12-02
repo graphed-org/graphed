@@ -93,6 +93,18 @@ def test_a_numpy_function_on_a_deferred_array_records_as_awkward_answers_it(
     _check(op, arr)
 
 
+@pytest.mark.parametrize(
+    "fill",
+    [lambda x: gak.nan_to_num(x, nan=-0.0), lambda x: np.nan_to_num(x, nan=-0.0)],
+    ids=["gak", "numpy"],
+)
+def test_a_negative_zero_nan_fill_keeps_its_sign_bit(fill: Callable[[Any], Any]) -> None:
+    data = ak.Array([[np.nan, 1.0], [], [np.nan]])
+    got = graphed.materialize(fill(from_awkward(Session(AwkwardBackend()), "a", data)))
+    want = ak.nan_to_num(data, nan=-0.0)
+    assert ak.to_numpy(ak.flatten(got)).tobytes() == ak.to_numpy(ak.flatten(want)).tobytes()
+
+
 def test_a_numpy_function_awkward_lacks_in_gak_is_a_located_refusal() -> None:
     session = Session(AwkwardBackend())
     with pytest.raises(GraphedError, match=r"no deferred ak\.round"):

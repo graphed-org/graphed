@@ -128,6 +128,7 @@ pub(crate) struct ParamMap(Vec<(String, ParamValue)>);
 impl ParamMap {
     pub(crate) fn new(mut entries: Vec<(String, ParamValue)>) -> Self {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.shrink_to_fit(); // every interned node keeps its params for the store's lifetime
         Self(entries)
     }
 

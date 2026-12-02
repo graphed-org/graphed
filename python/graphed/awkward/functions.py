@@ -821,7 +821,7 @@ def nan_to_num(
 ) -> Array:
     """Record ``ak.nan_to_num``; ``copy`` is accepted and ignored."""
     params: dict[str, ParamValue] = {}
-    if nan != 0.0:
+    if nan != 0.0 or np.signbit(nan):  # -0.0 == 0.0, yet it fills a different bit pattern
         params["nan"] = nan
     if posinf is not None:
         params["posinf"] = posinf
