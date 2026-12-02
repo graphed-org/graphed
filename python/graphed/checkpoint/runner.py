@@ -227,9 +227,9 @@ def run_shuffle_resumable(
 
     Stage-process convention: ``process(task, inputs, resources) -> bytes`` where ``inputs`` is the
     tuple of upstream dep block payloads (empty for stage 0). A plan with unbound ``services`` is
-    refused before its first task (``graphed.services.require_bound``), and a plan
-    :func:`~graphed.checkpoint.resumable` refuses with ``TypeError`` is refused the same way, both
-    before any store I/O. The store's environment record is checked as :func:`run_resumable`
+    refused before its first task (``graphed.services.require_bound``), and a plan whose stages
+    :func:`~graphed.checkpoint.resumable` refuses to key is refused with ``TypeError``, both before
+    any store I/O. The store's environment record is checked as :func:`run_resumable`
     checks it.
     """
     require_bound(plan)

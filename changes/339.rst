@@ -4,4 +4,5 @@
   salt, so a rebuilt join or shuffle plan whose stages differ only in the source frames they ship
   (a comment line moved, another zlib build) reuses every block. Journals written by earlier
   versions are not reused: the first resume after upgrading recomputes every block once. It now
-  refuses, with ``TypeError`` before any store I/O, the plans ``resumable`` refuses (#339).
+  refuses, with ``TypeError`` before any store I/O, a plan whose stages ``resumable`` refuses to
+  key (#339).
