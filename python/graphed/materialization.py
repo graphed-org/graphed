@@ -148,18 +148,20 @@ def _keep(session: Session, nid: int, chunks: Sequence[object], reads: dict[int,
 
 
 def _downstream(
-    nodes: Sequence[Mapping[str, Any]], seed: Callable[[int, Mapping[str, Any]], bool]
+    nodes: Sequence[tuple[int, Mapping[str, Any]]], seed: Callable[[int, Mapping[str, Any]], bool]
 ) -> set[int]:
     """Return the nodes ``seed`` picks and those downstream; a node's inputs precede it."""
     found: set[int] = set()
-    for nid, nd in enumerate(nodes):
+    for nid, nd in nodes:
         if not found.isdisjoint(nd["inputs"]) or seed(nid, nd):
             found.add(nid)
     return found
 
 
 def _paired_by_chunk(
-    session: Session, nodes: Sequence[Mapping[str, Any]], among: Container[int] | None = None
+    session: Session,
+    nodes: Sequence[tuple[int, Mapping[str, Any]]],
+    among: Container[int] | None = None,
 ) -> set[int]:
     """Return the nodes at or downstream of an op the backend pairs by chunk, not by row.
 
@@ -180,7 +182,9 @@ def _paired_by_chunk(
 
 def _partition_fed(session: Session, arrays: Sequence[Array]) -> frozenset[int]:
     """Return the sources ``arrays`` read through a function that reads its input partition."""
-    readers = _downstream(session._nodes(), lambda _, nd: wants_partition(nd.get("params") or {}))
+    readers = _downstream(
+        session._reached(arrays), lambda _, nd: wants_partition(nd.get("params") or {})
+    )
     return frozenset[int]().union(
         *(session.reachable_sources(a.node_id) for a in arrays if a.node_id in readers)
     )
@@ -276,7 +280,7 @@ def _first_entries(
     exhausted = True
     held = entries
     first: Callable[[], Partition] | None = None
-    paired = cache(lambda: _paired_by_chunk(session, session._nodes()))
+    paired = cache(lambda: _paired_by_chunk(session, session._reached(arrays)))
     fed = cache(lambda: _partition_fed(session, arrays))
     resources = LocalResources()
     try:
@@ -385,11 +389,9 @@ def _frontier(session: Session, arrays: Sequence[Array], nid: int, past: Set[int
     return session._proxies(nodes, arrays)
 
 
-def _past_boundary(session: Session, nodes: Sequence[Mapping[str, Any]] | None = None) -> set[int]:
+def _past_boundary(nodes: Sequence[tuple[int, Mapping[str, Any]]]) -> set[int]:
     """Return the nodes at or downstream of a boundary."""
-    return _downstream(
-        session._nodes() if nodes is None else nodes, lambda _, nd: nd["kind"] in _BOUNDARIES
-    )
+    return _downstream(nodes, lambda _, nd: nd["kind"] in _BOUNDARIES)
 
 
 def _positions(compiled: CompiledGraph) -> Callable[[int], int]:
@@ -577,16 +579,17 @@ def _evaluated(items: Iterable[Any], sample: _Sample | None = None) -> dict[int,
             )
             values.update(ran)
             continue
-        nodes = session._nodes()
+        ends = [*work.arrays, *_Joint(work.pieces).outputs()]
+        nodes = session._reached(ends)
         paired = _paired_by_chunk(session, nodes)
         # a pass over each partitioned source of a paired Array evaluates it chunk by chunk
         chunk_paired = [a for a in work.arrays if a.node_id in paired]
         for nid, data in (sources_read(chunk_paired) if chunk_paired else {}).items():
             if isinstance(data, PartitionedSource):
                 work.passes.setdefault(nid, _Joint())
-        past = _past_boundary(session, nodes) if work.pieces or work.passes else frozenset[int]()
+        past = _past_boundary(nodes) if work.pieces or work.passes else frozenset[int]()
         stranded = _paired_by_chunk(session, nodes, past) if paired else set()
-        if any(a.node_id in stranded for a in [*work.arrays, *_Joint(work.pieces).outputs()]):
+        if any(a.node_id in stranded for a in ends):
             raise ValueError(
                 "an op the backend pairs by chunk is downstream of a reduction, exchange or join "
                 "here, so materialize has no chunk to pair its operands by"
@@ -708,7 +711,7 @@ def head(array: Array, n: int = 5) -> Any:
     if n < 0:
         raise ValueError(f"head(n=) is at least 0, not {n}")
     session = array.session
-    if array.node_id in _past_boundary(session):
+    if array.node_id in _past_boundary(session._reached([array])):
         return materialize(array[:n])
     # a round costs per op, not per entry, so the first reads a few tens of entries
     entries = max(n, _HEAD_FIRST_ENTRIES) if n else 1

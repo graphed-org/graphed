@@ -419,6 +419,19 @@ class Session:
         """Return the store's node list (a copy)."""
         return self._store.nodes()
 
+    def _reached(self, arrays: Sequence[Array]) -> list[tuple[int, dict[str, Any]]]:
+        """Return each node ``arrays`` reach, inputs first, by its id and with its inputs' ids."""
+        with self._lock:
+            cone = self._store.cone(outputs=[a.node_id for a in arrays])
+        nodes = cone.nodes(members=False)
+        ids = [0] * len(nodes)
+        for nid, landed in enumerate(cone.node_map()):
+            if landed is not None:
+                ids[landed[0]] = nid
+        for node in nodes:
+            node["inputs"] = [ids[i] for i in node["inputs"]]
+        return list(zip(ids, nodes, strict=True))
+
     def _external_view(self) -> dict[int, tuple[Any, list[int]]]:
         """Return a copy of the External evaluators by node id."""
         with self._lock:
