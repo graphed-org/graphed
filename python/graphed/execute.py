@@ -42,6 +42,7 @@ __all__ = [
     "OnFailure",
     "compile_ir",
     "evaluate_ir",
+    "ir_nodes",
     "refuse_chunk_partials",
 ]
 
@@ -322,7 +323,7 @@ def evaluate_ir(
     partition = None if partition is None else cache(partition)  # one resolve however many ask
     blob = compiled.ir if isinstance(compiled, CompiledGraph) else compiled
     store = graphed.core.GraphStore.deserialize(bytes(blob))
-    nodes = store.nodes()
+    nodes = store.nodes(members=False)  # a stage's members are decoded as it runs
     evaluate = _rows_aligned(backend) if chunked else backend.eval_stage
     wanted = list(store.outputs()) if outputs is None else list(outputs)
     cone = None if outputs is None and given is None else ir_cone(nodes, wanted, stop=given or ())
@@ -337,6 +338,9 @@ def evaluate_ir(
     last = _last_consumers([inputs[nid] for nid in order], keep=set(wanted))
     release = {order[at]: done for at, done in last.items()}
     vals: list[object] = [None] * len(nodes)
+    stages_left = sum(nodes[nid]["kind"] == "stage" for nid in order if nid not in skipped)
+    if not stages_left:
+        del store
     for nid in order:
         nd = nodes[nid]
         if nid in skipped:
@@ -362,7 +366,12 @@ def evaluate_ir(
             call = partial(run, name, ins, nd["params"])
             vals[nid] = _dispatch(call, name, ins, (nid, None), on_failure)
         elif kind == "stage":
-            vals[nid] = _evaluate_stage(evaluate, nid, nd["members"], ins, on_failure)
+            members = store.stage_members(nid)
+            stages_left -= 1
+            if not stages_left:
+                del store  # nothing reads it again
+            vals[nid] = _evaluate_stage(evaluate, nid, members, ins, on_failure)
+            del members
         elif kind == "external":
             vals[nid] = _evaluate_external(nid, nd, ins, externals, on_failure, partition)
         else:  # pragma: no cover - the codec only emits the kinds above
@@ -534,8 +543,17 @@ def _unbound_external(chash: str) -> GraphedError:
     )
 
 
+def ir_nodes(compiled: CompiledGraph | bytes) -> list[dict[str, Any]]:
+    """Return ``compiled``'s nodes as ``GraphStore.nodes`` gives them, without stage members."""
+    blob = compiled.ir if isinstance(compiled, CompiledGraph) else compiled
+    return graphed.core.GraphStore.deserialize(bytes(blob)).nodes(members=False)
+
+
 def refuse_chunk_partials(
-    compiled: CompiledGraph | bytes, *, as_outputs: bool | Collection[int]
+    compiled: CompiledGraph | bytes,
+    *,
+    as_outputs: bool | Collection[int],
+    nodes: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Refuse a reduction node's chunk PARTIAL wherever it is not sound.
 
@@ -546,12 +564,14 @@ def refuse_chunk_partials(
     well: a writer has no combine, and every row it writes is a row of the dataset. A collection of
     compiled output ids refuses partials at exactly those outputs (a plan's writes). A keyed join
     of one source is refused the same way: a key's matches can sit in other chunks.
+
+    ``nodes`` is ``compiled``'s :func:`ir_nodes`, when the caller already holds them.
     """
-    blob = compiled.ir if isinstance(compiled, CompiledGraph) else compiled
-    store = graphed.core.GraphStore.deserialize(bytes(blob))
-    nodes = store.nodes()
+    nodes = ir_nodes(compiled) if nodes is None else nodes
     consumed = {i for nd in nodes for i in nd["inputs"]}
-    refused = set(store.outputs()) if as_outputs is True else set(as_outputs or ())
+    refused = (
+        {nd["id"] for nd in nodes if nd["output"]} if as_outputs is True else set(as_outputs or ())
+    )
     one_source = sum(nd["kind"] == "source" for nd in nodes) < 2
     for nid, nd in enumerate(nodes):
         if one_source and nd["kind"] == "join" and dict(nd["params"]).get("how") != "positional":

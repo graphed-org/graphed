@@ -462,7 +462,7 @@ def join_plan(
 
 
 def _barrier_sides(
-    builder: str, outputs: Sequence[Array], store: GraphStore
+    builder: str, outputs: Sequence[Array], store: GraphStore, nodes: Sequence[Mapping[str, Any]]
 ) -> tuple[int, tuple[int, ...], list[tuple[str, int, PartitionedSource]], set[int]]:
     """Return the barrier node, its inputs, the source each input reads, and the cone after it.
 
@@ -470,7 +470,6 @@ def _barrier_sides(
     """
     is_join = builder == "join_plan"
     session = outputs[0].session
-    nodes = store.nodes()
     barriers = [i for i, n in enumerate(nodes) if n["kind"] == ("join" if is_join else "exchange")]
     if not barriers:
         raise TypeError(
@@ -564,16 +563,18 @@ def _build(
     compiled = compile_ir(session, *outputs) if compiled is None else compiled
     ir = bytes(compiled.ir)
     store = GraphStore.deserialize(ir)
-    nodes = store.nodes()
-    barrier, targets, sides, post = _barrier_sides(builder, outputs, store)
+    nodes = store.nodes(
+        members=False
+    )  # one decode for every check below; none reads stage members
+    barrier, targets, sides, post = _barrier_sides(builder, outputs, store, nodes)
     params = dict(nodes[barrier]["params"])
-    refuse_chunk_partials(compiled, as_outputs=fold is None)
+    refuse_chunk_partials(compiled, as_outputs=fold is None, nodes=nodes)
     if fold is not None:
         fold = (per_output(fold[0], on_compiled, outputs, _slot_of(compiled)), fold[1], fold[2])
 
     backend_id = _backend_identity(session, backend)
     factory = worker_backend(session, backend)
-    wired = overriding(external_evaluators(session, compiled), externals)
+    wired = overriding(external_evaluators(session, compiled, nodes), externals)
     frames = compiled.correspondence.frames
     steps = [steps_for(data, steps_per_file) for _, _, data in sides]
     side_parts = [data.partitions(n) for n, (_, _, data) in zip(steps, sides, strict=True)]
@@ -641,7 +642,7 @@ def _build(
     return DurablePlanV2(
         ir=ir,
         stages=tuple(stages),
-        services=plan_services(session, compiled, names),
+        services=plan_services(session, compiled, names, nodes),
         finalize=None if finalize is None else OpSpec.from_callable(finalize),
     )
 

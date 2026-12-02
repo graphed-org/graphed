@@ -189,6 +189,12 @@ impl GraphStore {
         self.intern(key)
     }
 
+    /// One node's key, cloned under the lock (decoding it allocates Python objects, outside it).
+    pub(crate) fn node(&self, id: NodeId) -> Result<NodeKey, BadNodeId> {
+        let at = usize::try_from(id).map_err(|_| BadNodeId(id))?;
+        self.lock().nodes.get(at).cloned().ok_or(BadNodeId(id))
+    }
+
     /// Snapshot the arena + outputs for the optimizer (clone under one lock).
     pub(crate) fn snapshot(&self) -> (Vec<NodeKey>, Vec<NodeId>) {
         let g = self.lock();

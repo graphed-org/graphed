@@ -1,0 +1,7 @@
+.. under: 0.0.12 (unreleased)
+
+* A plan no longer decodes every fused stage's members up front. ``GraphStore.nodes(members=False)``
+  leaves them out, and ``GraphStore.stage_members(id)`` decodes one stage's. Building a plan now
+  decodes its IR once, without members. A task decodes each stage's members just before evaluating
+  it and drops them afterwards, so neither the driver nor a worker holds every stage's members
+  (#336).
