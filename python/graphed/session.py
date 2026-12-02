@@ -161,13 +161,17 @@ class Session:
         self._source_names: dict[int, str] = {}
         # source name -> (form description, data, identity)
         self._slots: dict[str, tuple[object, object, object]] = {}
-        self._ops: dict[int, tuple[str, dict[str, ParamValue], list[int]]] = {}
+        self._ops: dict[int, tuple[str, Mapping[str, ParamValue], list[int]]] = {}
         self._externals: dict[int, tuple[Callable[[object], object], list[int]]] = {}
         self._services: dict[str, ServiceSpec] = {}
-        self._provenance: dict[int, Provenance] = {}
-        # node -> (file, line, reads) -> its Site: an interned node has many, a rerun line one, and
-        # the reads keep two callers of one helper line apart
-        self._sites: dict[int, dict[tuple[str, int, tuple[Site, ...]], Site]] = {}
+        # node -> its Site, or (file, line, reads) -> its Site once it has two: an interned node
+        # has many, a rerun line one, and the reads keep two callers of one helper line apart
+        self._sites: dict[int, Site | dict[tuple[str, int, tuple[Site, ...]], Site]] = {}
+        # one object per distinct value that many nodes hold: params (read-only, as nodes share
+        # them) by their typed items, so 0.0 and -0.0 or 1 and True stay apart; lines; row sets
+        self._params: dict[tuple[tuple[str, type, object], ...], Mapping[str, ParamValue]] = {}
+        self._lines_held: dict[Provenance, Provenance] = {}
+        self._rows_held: dict[tuple[int, ...], tuple[int, ...]] = {}
         # M10 (plan A.1): with incremental=True the session maintains the reduced view AS THE
         # GRAPH IS BUILT — every record steps an IncrementalReducer whose per-step work is the
         # delta, so compile time never pays a whole-history optimization.
@@ -432,12 +436,22 @@ class Session:
         if array._site is not None:
             return array._site.provenance
         with self._lock:
-            return self._provenance[array.node_id]
+            return self._sites_of(array.node_id)[0].provenance
+
+    @property
+    def _provenance(self) -> dict[int, Provenance]:
+        """Each node's first recorded line."""
+        with self._lock:
+            return {nid: self._sites_of(nid)[0].provenance for nid in self._sites}
+
+    def _sites_of(self, nid: int) -> tuple[Site, ...]:
+        held = self._sites[nid]
+        return (held,) if isinstance(held, Site) else tuple(held.values())
 
     def _reading(self, array: Array) -> tuple[Site, ...]:
         # a proxy built from a bare node id stands for all of its node's recordings
         site = array._site
-        return tuple(self._sites[array.node_id].values()) if site is None else (site,)
+        return self._sites_of(array.node_id) if site is None else (site,)
 
     def _live(self, outputs: Sequence[Array]) -> set[Site]:
         """Return the recordings ``outputs`` were built from."""
@@ -453,8 +467,8 @@ class Session:
             return live
 
     def _feeding(self, nid: int, live: Set[Site]) -> list[Site]:
-        sites = list(self._sites[nid].values())
-        return [site for site in sites if site in live] or sites[:1]
+        sites = self._sites_of(nid)
+        return [site for site in sites if site in live] or list(sites[:1])
 
     def _lines(self, nid: int, live: Set[Site]) -> tuple[Provenance, ...]:
         """Return ``nid``'s lines: the first feeding ``live``, then those a frame names.
@@ -464,7 +478,7 @@ class Session:
         must not change when the Session records more.
         """
         with self._lock:
-            sites = list(self._sites[nid].values())
+            sites = self._sites_of(nid)
             if len(sites) == 1:
                 return (sites[0].provenance,)
             feeding = self._feeding(nid, live)
@@ -616,8 +630,7 @@ class Session:
         ``graphed.preserve.inspect`` renders it so every preserved node maps back to the analysis
         line that created it, without executing anything.
         """
-        with self._lock:
-            provenance = dict(self._provenance)
+        provenance = self._provenance
         return {
             nid: {
                 "filename": p.filename,
@@ -815,16 +828,33 @@ class Session:
     ) -> Array:
         # the caller holds `_lock` from the store add through here
         self._forms.setdefault(node_id, form)
-        if op is not None:
-            self._ops.setdefault(node_id, op)
-        self._provenance.setdefault(node_id, prov)
-        if rows is None:
-            rows = self._carried(inputs) if getattr(form, "has_rows", True) else ()
-        self._row_sources.setdefault(node_id, rows)
+        if op is not None and node_id not in self._ops:
+            name, params, ids = op
+            key = tuple(
+                (k, type(v), v.hex() if isinstance(v, float) else v) for k, v in params.items()
+            )
+            shared = self._params.get(key)
+            if shared is None:
+                shared = self._params[key] = types.MappingProxyType(params)
+            self._ops[node_id] = (name, shared, ids)
+        prov = self._lines_held.setdefault(prov, prov)
+        if node_id not in self._row_sources:
+            if rows is None:
+                rows = self._carried(inputs) if getattr(form, "has_rows", True) else ()
+            self._row_sources[node_id] = self._rows_held.setdefault(rows, rows)
         reads = tuple(site for array in inputs for site in self._reading(array))
-        site = self._sites.setdefault(node_id, {}).setdefault(
-            (prov.filename, prov.lineno, reads), Site(prov, reads)
-        )
+        key_of = (prov.filename, prov.lineno, reads)
+        held = self._sites.get(node_id)
+        if held is None:
+            site = self._sites[node_id] = Site(prov, reads)
+        elif isinstance(held, dict):
+            site = held.setdefault(key_of, Site(prov, reads))
+        elif (held.provenance.filename, held.provenance.lineno, held.reads) == key_of:
+            site = held
+        else:
+            site = Site(prov, reads)
+            first = (held.provenance.filename, held.provenance.lineno, held.reads)
+            self._sites[node_id] = {first: held, key_of: site}
         self._step_reducer()
         return self._wrap(node_id, site, inputs)
 

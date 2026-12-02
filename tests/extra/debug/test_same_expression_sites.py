@@ -148,7 +148,7 @@ def test_a_rerun_line_is_one_site(events: Any) -> None:
     session, ev = events()
     for _ in range(30):
         lead = ev.m[:, 0]
-    assert len(session._sites[lead.node_id]) == 1
+    assert len(session._sites_of(lead.node_id)) == 1
     assert failure(via_materialize, lead * 2).user_frame.also == ()
 
 
