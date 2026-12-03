@@ -12,7 +12,7 @@ codec and naming suffix.
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import os
 import shutil
 import warnings
@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from graphed.core import Partition
 from graphed.core.execution import Plan, Task, WorkerResources
+
+_LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from graphed.services import ServiceSpec
@@ -197,8 +199,35 @@ def url_fs(url: str, **storage_options: Any) -> tuple[Any, str]:
             "wrapped path under itself; pass the wrapped URL instead",
             stacklevel=3,
         )
-    fs, stripped = url_to_fs(url.removeprefix("dir::"), **storage_options)
+    # a cached listing would predate what another task or process wrote (fsspec-xrootd, s3)
+    options = {"use_listings_cache": False, **storage_options}
+    fs, stripped = url_to_fs(url.removeprefix("dir::"), **options)
     return fs, stripped
+
+
+def info_or_none(fs: Any, path: str) -> dict[str, Any] | None:
+    """``fs.info(path)``, or ``None`` only once ``path`` is confirmed absent; other errors raise.
+
+    fsspec-xrootd raises a plain ``OSError`` for a missing path, so such an error is settled by
+    listing the parent: absent when that listing succeeds without ``path``, or when it fails
+    because the parent is itself confirmed absent.
+    """
+    try:
+        info: dict[str, Any] = fs.info(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        parent, _, name = path.rstrip("/").rpartition("/")
+        try:
+            listing = fs.ls(parent, detail=True)
+        except OSError:
+            if not name or info_or_none(fs, parent) is not None:
+                raise
+            return None
+        if any(entry["name"].rstrip("/").rpartition("/")[2] == name for entry in listing):
+            raise
+        return None
+    return info
 
 
 def part_fs(path: str, **storage_options: Any) -> tuple[Any, str]:
@@ -239,10 +268,8 @@ def staged_file(staged: str, path: str, **storage_options: Any) -> bool:
     if fs is None:
         found, isdir = os.path.lexists(where), os.path.isdir(where)
     else:
-        try:
-            found, isdir = True, fs.info(where)["type"] == "directory"
-        except FileNotFoundError:
-            found = isdir = False
+        info = info_or_none(fs, where)
+        found, isdir = info is not None, info is not None and info["type"] == "directory"
     if isdir:
         raise IsADirectoryError(f"part {path!r} was written as a directory, not one file")
     return found
@@ -259,14 +286,38 @@ def commit_part(staged: str, path: str, **storage_options: Any) -> None:
 
 
 def remove_staging(directory: str, **storage_options: Any) -> None:
-    """Remove a staging directory and whatever an attempt left in it."""
+    """Remove a staging directory and whatever an attempt left in it.
+
+    A failure is logged, never raised: it must not fail or mask the task's outcome.
+    """
     fs, where = part_fs(directory, **storage_options)
-    if fs is None:
-        shutil.rmtree(where, ignore_errors=True)
-    else:
-        # as rmtree's ignore_errors: a failed cleanup must not fail or mask the task's outcome
-        with contextlib.suppress(OSError):
-            fs.rm(where, recursive=True)
+    try:
+        if fs is None:
+            shutil.rmtree(where)
+            return
+        try:
+            found = fs.find(where, withdirs=True, detail=True, on_error="raise")
+        except OSError:
+            # an attempt that wrote nothing never created it
+            if info_or_none(fs, where) is not None:
+                raise
+            return
+        # entry by entry, children before parents: fsspec-xrootd's rm(recursive=True) removes a
+        # directory as a file
+        for path in sorted(found, reverse=True):
+            if found[path]["type"] != "directory":
+                fs.rm_file(path)
+                continue
+            try:
+                fs.rmdir(path)
+            except OSError:
+                # an object store's directory is implicit, gone once empty
+                if info_or_none(fs, path) is not None:
+                    raise
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _LOG.warning("could not remove staging directory %s: %s", directory, exc)
 
 
 # ---- the partitioned-source protocol (read side of the base) ------------------------------------
