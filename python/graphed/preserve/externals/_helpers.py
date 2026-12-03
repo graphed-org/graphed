@@ -214,7 +214,8 @@ def _parse_entry(
         return ("const", entry[1:])
     if isinstance(entry, str) and entry.startswith("$"):
         digits = entry[1:]
-        if not (digits.isascii() and digits.isdecimal()):  # int() also takes " 1", "1_0", non-ASCII digits
+        # int() also takes " 1", "1_0" and non-ASCII digits
+        if not (digits.isascii() and digits.isdecimal()):
             escape = f"; write '${entry}' for the constant {entry!r}" if allow_constants else ""
             raise PreserveError(f"call template slot {entry!r} is not '$<int>'{escape}")
         i = int(digits)
