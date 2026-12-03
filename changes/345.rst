@@ -1,0 +1,7 @@
+.. under: 0.0.12 (unreleased)
+
+* A second run of the same analysis skips the projection replay when ``GRAPHED_PROJECTION_CACHE``
+  names a directory: ``graphed.awkward.project_buffers_many`` keeps its answer there under a key of
+  the outputs' recorded graph, the forms of their sources and Externals, the behaviors and the
+  installed distributions, and any change to those replays. An unreadable or corrupt entry replays;
+  entries are written whole (#345).

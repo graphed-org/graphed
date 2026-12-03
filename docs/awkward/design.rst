@@ -68,6 +68,13 @@ out what event data is needed. They are also
 correct whether or not the graph has been optimized: the replay runs the operations, and a fused
 group contains them unchanged.
 
+On a large analysis that replay takes seconds on every run. Set ``GRAPHED_PROJECTION_CACHE`` to
+a directory and ``project_buffers_many`` keeps its answer there: a later run of the same analysis
+on inputs of the same schema, under the same installed packages, reads it back instead of
+replaying. Any edit to a recorded operation, a different input schema or a different package
+version replays and keeps a new answer. Behavior code edited in an editable install keeps its
+name and is not seen; clear the directory after such an edit.
+
 Why the types are right before a file is opened
 -----------------------------------------------
 
