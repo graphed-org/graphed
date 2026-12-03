@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import logging
 import uuid
@@ -24,10 +23,19 @@ from graphed.numpy import NumpyBackend, NumpyForm
 
 fsspec = pytest.importorskip("fsspec")
 from fsspec.implementations.memory import MemoryFileSystem  # noqa: E402
+from fsspec.registry import _registry  # noqa: E402
 from fsspec.spec import AbstractFileSystem  # noqa: E402
 
 
-class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
+class _Memory(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
+    """The memory filesystem under its own scheme."""
+
+    @classmethod
+    def _strip_protocol(cls, path: str) -> str:
+        return str(MemoryFileSystem._strip_protocol(path.removeprefix(f"{cls.protocol}://")))
+
+
+class XrootdLike(_Memory):
     """The memory filesystem with fsspec-xrootd 0.5.5's removal, listing cache and missing paths.
 
     ``rm`` removes each expanded path as a file, and removing a directory as a file fails;
@@ -37,10 +45,6 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
 
     protocol = "xrdmem"
     rm = AbstractFileSystem.rm
-
-    @classmethod
-    def _strip_protocol(cls, path: str) -> str:
-        return str(MemoryFileSystem._strip_protocol("memory://" + path.removeprefix("xrdmem://")))
 
     def rm_file(self, path: str) -> None:
         if self.isdir(path):
@@ -84,27 +88,17 @@ class StuckDirectories(XrootdLike):
 
     protocol = "stuckmem"
 
-    @classmethod
-    def _strip_protocol(cls, path: str) -> str:
-        return str(
-            MemoryFileSystem._strip_protocol("memory://" + path.removeprefix("stuckmem://"))
-        )
-
     def rmdir(self, path: str) -> None:
         raise OSError(f"Directory not removed properly: {path}")
 
 
-class S3Like(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
+class S3Like(_Memory):
     """The memory filesystem with an object store's implicit directories.
 
     As s3fs's ``rmdir`` of a key: a directory goes once empty, and removing it raises.
     """
 
     protocol = "s3mem"
-
-    @classmethod
-    def _strip_protocol(cls, path: str) -> str:
-        return str(MemoryFileSystem._strip_protocol("memory://" + path.removeprefix("s3mem://")))
 
     def rmdir(self, path: str) -> None:
         super().rmdir(path)
@@ -130,7 +124,7 @@ def json_codec(value: object, path: str, kv: Mapping[str, str] | None) -> None:
 
 @pytest.fixture
 def top(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    registry = importlib.import_module("fsspec.registry")._registry
+    registry = _registry
     monkeypatch.setitem(registry, "xrdmem", XrootdLike)
     monkeypatch.setitem(registry, "stuckmem", StuckDirectories)
     monkeypatch.setitem(registry, "s3mem", S3Like)
@@ -208,7 +202,7 @@ def test_a_failed_cleanup_is_logged_and_the_task_still_succeeds(
 
 def test_a_listing_cached_before_the_attempt_does_not_hide_its_staging_directory(top: str) -> None:
     SequentialRunner().run(_plan(f"xrdmem://{top}"))
-    XrootdLike().ls(top)
+    gw.url_fs(f"xrdmem://{top}")[0].ls(top)
     SequentialRunner().run(_plan(f"xrdmem://{top}"))
     assert _left(top) == [top, f"{top}/sub", f"{top}/sub/fa.json"]
 

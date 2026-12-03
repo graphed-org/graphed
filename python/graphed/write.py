@@ -200,7 +200,9 @@ def url_fs(url: str, **storage_options: Any) -> tuple[Any, str]:
             "wrapped path under itself; pass the wrapped URL instead",
             stacklevel=3,
         )
-    fs, stripped = url_to_fs(url.removeprefix("dir::"), **storage_options)
+    # a cached listing would predate what another task or process wrote (fsspec-xrootd, s3)
+    options = {"use_listings_cache": False, **storage_options}
+    fs, stripped = url_to_fs(url.removeprefix("dir::"), **options)
     return fs, stripped
 
 
@@ -242,9 +244,11 @@ def staged_file(staged: str, path: str, **storage_options: Any) -> bool:
     if fs is None:
         found, isdir = os.path.lexists(where), os.path.isdir(where)
     else:
-        # exists, not info: fsspec-xrootd's info raises a plain OSError for a missing path
-        found = fs.exists(where)
-        isdir = found and fs.isdir(where)
+        try:
+            found, isdir = True, fs.info(where)["type"] == "directory"
+        # not FileNotFoundError: fsspec-xrootd's info raises a plain OSError for a missing path
+        except OSError:
+            found = isdir = False
     if isdir:
         raise IsADirectoryError(f"part {path!r} was written as a directory, not one file")
     return found
@@ -270,12 +274,10 @@ def remove_staging(directory: str, **storage_options: Any) -> None:
         if fs is None:
             shutil.rmtree(where)
             return
-        # a listing of the parent cached before the attempt would hide it (fsspec-xrootd)
-        fs.invalidate_cache(where.rsplit("/", 1)[0])
         found = fs.find(where, withdirs=True, detail=True)
-        # entry by entry, deepest first: fsspec-xrootd's rm(recursive=True) removes a directory as
-        # a file
-        for path in sorted(found, key=lambda path: path.count("/"), reverse=True):
+        # entry by entry, children before parents: fsspec-xrootd's rm(recursive=True) removes a
+        # directory as a file
+        for path in sorted(found, reverse=True):
             if found[path]["type"] != "directory":
                 fs.rm_file(path)
             else:
