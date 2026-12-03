@@ -12,7 +12,6 @@ codec and naming suffix.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import shutil
@@ -210,7 +209,8 @@ def info_or_none(fs: Any, path: str) -> dict[str, Any] | None:
     """``fs.info(path)``, or ``None`` only once ``path`` is confirmed absent; other errors raise.
 
     fsspec-xrootd raises a plain ``OSError`` for a missing path, so such an error is settled by
-    listing the parent: absent only when that listing succeeds without ``path``.
+    listing the parent: absent when that listing succeeds without ``path``, or when it fails
+    because the parent is itself confirmed absent.
     """
     try:
         info: dict[str, Any] = fs.info(path)
@@ -218,7 +218,12 @@ def info_or_none(fs: Any, path: str) -> dict[str, Any] | None:
         return None
     except OSError:
         parent, _, name = path.rstrip("/").rpartition("/")
-        listing = fs.ls(parent, detail=True)
+        try:
+            listing = fs.ls(parent, detail=True)
+        except OSError:
+            if not name or info_or_none(fs, parent) is not None:
+                raise
+            return None
         if any(entry["name"].rstrip("/").rpartition("/")[2] == name for entry in listing):
             raise
         return None
@@ -290,16 +295,25 @@ def remove_staging(directory: str, **storage_options: Any) -> None:
         if fs is None:
             shutil.rmtree(where)
             return
-        found = fs.find(where, withdirs=True, detail=True)
+        try:
+            found = fs.find(where, withdirs=True, detail=True, on_error="raise")
+        except OSError:
+            # an attempt that wrote nothing never created it
+            if info_or_none(fs, where) is not None:
+                raise
+            return
         # entry by entry, children before parents: fsspec-xrootd's rm(recursive=True) removes a
         # directory as a file
         for path in sorted(found, reverse=True):
             if found[path]["type"] != "directory":
                 fs.rm_file(path)
-            else:
+                continue
+            try:
+                fs.rmdir(path)
+            except OSError:
                 # an object store's directory is implicit, gone once empty
-                with contextlib.suppress(FileNotFoundError):
-                    fs.rmdir(path)
+                if info_or_none(fs, path) is not None:
+                    raise
     except FileNotFoundError:
         pass
     except OSError as exc:

@@ -39,22 +39,39 @@ class XrootdLike(_Memory):
     """The memory filesystem with fsspec-xrootd 0.5.5's removal, listing cache and missing paths.
 
     ``rm`` removes each expanded path as a file, and removing a directory as a file fails;
-    ``info`` answers from a cached listing of the parent when there is one; a missing path raises
-    a plain ``OSError``; only ``mv`` and ``invalidate_cache`` drop a cached listing.
+    ``info`` answers from a cached listing of the parent when there is one; only ``mv`` and
+    ``invalidate_cache`` drop a cached listing. ``info``, ``ls``, ``rm_file`` and ``rmdir`` of a
+    missing path raise a plain ``OSError`` (errno ``None``) with the server's ``[3011]`` text.
     """
 
     protocol = "xrdmem"
     rm = AbstractFileSystem.rm
+    # a walk over ls, not the memory filesystem's scan of its store
+    find = AbstractFileSystem.find
 
     def rm_file(self, path: str) -> None:
         if self.isdir(path):
             raise OSError(
                 f"File not removed properly: [3016] Unable to remove {path}; Is a directory"
             )
-        super().rm_file(path)
+        try:
+            super().rm_file(path)
+        except FileNotFoundError as exc:
+            raise OSError(f"File not removed properly: [3011] Unable to remove {path}") from exc
+
+    def rmdir(self, path: str) -> None:
+        try:
+            super().rmdir(path)
+        except OSError as exc:
+            raise OSError(
+                f"Directory not removed properly: [3011] Unable to rmdir {path}"
+            ) from exc
 
     def ls(self, path: str, detail: bool = True, **kwargs: Any) -> list[Any]:
-        listing = super().ls(path, detail=True, **kwargs)
+        try:
+            listing = super().ls(path, detail=True, **kwargs)
+        except FileNotFoundError as exc:
+            raise OSError(f"[3011] Unable to stat {path}; No such file or directory") from exc
         self.dircache[self._strip_protocol(path)] = listing
         return listing if detail else [entry["name"] for entry in listing]
 
@@ -69,7 +86,8 @@ class XrootdLike(_Memory):
         try:
             return dict(super().info(path, **kwargs))
         except FileNotFoundError as exc:
-            raise OSError(f"File stat request failed: {path}") from exc
+            message = f"[3011] Unable to stat {path}; No such file or directory"
+            raise OSError(f"File stat request failed: {message}") from exc
 
     def invalidate_cache(self, path: str | None = None) -> None:
         if path is None:
@@ -103,6 +121,16 @@ class S3Like(_Memory):
     def rmdir(self, path: str) -> None:
         super().rmdir(path)
         raise FileNotFoundError(path)
+
+
+class VanishingDirectories(XrootdLike):
+    """A filesystem where a directory is gone by the time its rmdir answers."""
+
+    protocol = "gonemem"
+
+    def rmdir(self, path: str) -> None:
+        super().rmdir(path)
+        super().rmdir(path)
 
 
 class FlakyStat(XrootdLike):
@@ -151,6 +179,7 @@ def top(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setitem(registry, "stuckmem", StuckDirectories)
     monkeypatch.setitem(registry, "s3mem", S3Like)
     monkeypatch.setitem(registry, "flakymem", FlakyStat)
+    monkeypatch.setitem(registry, "gonemem", VanishingDirectories)
     monkeypatch.setitem(registry, "unlistmem", UnlistableStaging)
     name = f"/staging-{uuid.uuid4().hex}"
     yield name
@@ -208,7 +237,7 @@ def test_a_committed_part_leaves_no_staging_directory(top: str) -> None:
     assert json.loads(MemoryFileSystem().cat_file(f"{top}/sub/fa.json")) == [0.0, 1.0, 2.0]
 
 
-@pytest.mark.parametrize("scheme", ["xrdmem", "s3mem"])
+@pytest.mark.parametrize("scheme", ["xrdmem", "s3mem", "gonemem"])
 def test_a_failed_attempt_leaves_no_staging_directory_and_earlier_parts_intact(
     scheme: str, top: str
 ) -> None:
@@ -277,3 +306,28 @@ def test_a_written_part_that_cannot_be_stated_fails_its_task_and_commits_nothing
 def test_a_part_whose_absence_cannot_be_confirmed_fails_its_task(top: str) -> None:
     with pytest.raises(OSError, match="directory info"):
         SequentialRunner().run(_plan(f"unlistmem://{top}", codec=nothing_codec))
+
+
+def test_a_staging_directory_that_cannot_be_listed_is_logged(
+    top: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="graphed.write"):
+        value = SequentialRunner().run(_plan(f"unlistmem://{top}")).value
+    assert value == [f"unlistmem://{top}/sub/fa.json"]
+    (record,) = [r for r in caplog.records if r.name == "graphed.write"]
+    assert "directory info" in record.getMessage()
+
+
+class Unreachable:
+    """A filesystem that can neither stat nor list anything."""
+
+    def info(self, path: str) -> dict[str, Any]:
+        raise OSError(f"File stat request failed: {path}")
+
+    def ls(self, path: str, detail: bool = True) -> list[Any]:
+        raise OSError(f"Server failed to provide directory info: {path}")
+
+
+def test_absence_that_cannot_be_confirmed_up_to_the_root_raises() -> None:
+    with pytest.raises(OSError, match="directory info"):
+        gw.info_or_none(Unreachable(), "/eos/a/b.json")
