@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -18,10 +18,11 @@ _DATA = b"hello world" * 100
 
 
 class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
-    """The memory filesystem with fsspec-xrootd 0.5.5's semantics, as measured on EOS.
+    """The memory filesystem with fsspec-xrootd 0.5.5's semantics.
 
     ``info``, ``ls`` and ``cat_file`` of a missing path raise a plain ``OSError`` (errno ``None``)
-    with the server's ``[3011]`` text; ``cat_file`` requires ``start`` and ``end``.
+    with the server's ``[3011]`` text; ``cat_file`` requires ``start`` and ``end``; ``pipe_file``
+    is not implemented.
     """
 
     protocol = "xrdstore"
@@ -41,6 +42,9 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
             return list(super().ls(path, detail=detail, **kwargs))
         except FileNotFoundError as exc:
             raise OSError(f"[3011] Unable to stat {path}") from exc
+
+    def pipe_file(self, path: str, value: bytes, **kwargs: Any) -> None:
+        raise NotImplementedError
 
     def cat_file(self, path: str, start: int | None, end: int | None, **kwargs: Any) -> bytes:
         try:
@@ -66,26 +70,48 @@ class Unreachable(XrootdLike):
         return super().cat_file(path, start, end, **kwargs)
 
 
+class FlakyRead(XrootdLike):
+    """A server whose first read of each blob fails."""
+
+    protocol = "flakystore"
+    failed: ClassVar[set[str]] = set()
+
+    def cat_file(self, path: str, start: int | None, end: int | None, **kwargs: Any) -> bytes:
+        if "/objects/" in path and path not in self.failed:
+            self.failed.add(path)
+            raise OSError("Bytes failed to read from open file: [3012] server timeout")
+        return super().cat_file(path, start, end, **kwargs)
+
+
 @pytest.fixture
 def root(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setitem(_registry, "xrdstore", XrootdLike)
     monkeypatch.setitem(_registry, "downstore", Unreachable)
+    monkeypatch.setitem(_registry, "flakystore", FlakyRead)
     name = f"/store-{uuid.uuid4().hex}"
     yield name
     MemoryFileSystem().rm(name, recursive=True)
 
 
-def test_a_blob_round_trips_and_a_missing_one_reads_as_none(root: str) -> None:
+def test_a_blob_and_a_record_round_trip_and_a_missing_blob_reads_as_none(root: str) -> None:
     store = FsspecStore(f"xrdstore://{root}")
     digest = store.put(_DATA)
     assert store.get(digest) == _DATA
     assert store.get(Store.content_hash(b"never written")) is None
+    store.record_dead({"task": "t"})
+    assert store.dead_letters() == [{"task": "t"}]
 
 
-def test_a_blob_the_server_cannot_stat_or_open_raises(root: str) -> None:
+def test_a_blob_the_server_cannot_stat_or_read_is_rewritten_by_put_and_raises_on_get(
+    root: str,
+) -> None:
     digest = FsspecStore(f"xrdstore://{root}").put(_DATA)
     store = FsspecStore(f"downstore://{root}")
-    with pytest.raises(OSError, match="server timeout"):
-        store.put(_DATA)
+    assert store.put(_DATA) == digest
     with pytest.raises(OSError, match="server timeout"):
         store.get(digest)
+
+
+def test_a_read_that_fails_once_on_a_present_blob_is_read_again(root: str) -> None:
+    digest = FsspecStore(f"xrdstore://{root}").put(_DATA)
+    assert FsspecStore(f"flakystore://{root}").get(digest) == _DATA

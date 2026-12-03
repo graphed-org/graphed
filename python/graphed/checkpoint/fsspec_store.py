@@ -80,13 +80,27 @@ class FsspecStore:
         digest = Store.content_hash(data)
         path = f"{self.objects}/{digest}"
         if digest in self._bad or self._size(path) != len(data):
-            self.fs.pipe_file(path, data)
+            self._write(path, data)
             self._bad.discard(digest)
         return digest
 
     def _size(self, path: str) -> int | None:
-        info = info_or_none(self.fs, path)
-        return None if info is None else int(info["size"])
+        try:
+            size: int | None = self.fs.info(path)["size"]
+        # any failure, not only FileNotFoundError (fsspec-xrootd's missing path is a plain
+        # OSError): rewriting a content-addressed blob is harmless, and confirming its absence
+        # would list objects/ on every put
+        except OSError:
+            return None
+        return size
+
+    def _write(self, path: str, data: bytes) -> None:
+        try:
+            self.fs.pipe_file(path, data)
+        # fsspec-xrootd 0.5.5 does not implement pipe_file
+        except NotImplementedError:
+            with self.fs.open(path, "wb") as handle:
+                handle.write(data)
 
     def get(self, digest: str) -> bytes | None:
         """Return the blob named ``digest``.
@@ -97,10 +111,13 @@ class FsspecStore:
         try:
             # start and end spelled out: fsspec-xrootd 0.5.5's cat_file requires them
             data: bytes = self.fs.cat_file(path, start=None, end=None)
-        except OSError:
-            if info_or_none(self.fs, path) is not None:
-                raise
+        except FileNotFoundError:
             return None
+        except OSError:
+            if info_or_none(self.fs, path) is None:
+                return None
+            # written since the read, or the read failed: one more read answers which
+            data = self.fs.cat_file(path, start=None, end=None)
         if Store.content_hash(data) == digest:
             return data
         self._bad.add(digest)
@@ -155,7 +172,7 @@ class FsspecStore:
                 self._new_writer()
             seq = self._seq
             self._seq += 1
-        self.fs.pipe_file(f"{prefix}/{self._writer}-{seq:012d}", _record_line(record).encode())
+        self._write(f"{prefix}/{self._writer}-{seq:012d}", _record_line(record).encode())
 
     def _records(self, pattern: str) -> list[Any]:
         # the root is escaped because a user's path is data, not glob syntax
