@@ -17,15 +17,26 @@ been reduced (it replays the ops, which a fused stage contains unchanged).
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import hashlib
+import importlib.metadata
+import json
+import os
+import sys
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import awkward as ak
 import numpy as np
 
 from graphed import Array, Session
+from graphed.checkpoint.resume import _environment
+from graphed.core.plan import _sha256_hex
 from graphed.projection import (
     CONSERVATIVE,
     BufferNeed,
@@ -33,9 +44,11 @@ from graphed.projection import (
     Projection,
     handle_opaque,
 )
+from graphed.session import CheckedExternal
 from graphed.systematics.by_label import _reach
 from graphed.systematics.varied import expanding
 
+from ._form_order import ordered_form
 from .backend import AwkwardForm
 
 _STRUCTURAL = ("is_list", "is_regular", "is_option", "is_indexed")
@@ -484,8 +497,156 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
 
     The union of their needs, from one reporting typetracer per source rather than one per source
     per output.
+
+    With ``GRAPHED_PROJECTION_CACHE`` naming a directory, the answer is kept there under a key of
+    everything it is computed from (each output's recorded graph, its sources' forms, the
+    behaviors, ``on_fail``, the installed distributions, and the files of every loaded module no
+    installed distribution's RECORD lists), and a later run with the same key reads it back
+    instead of replaying. Nothing is kept when the program has no file (a REPL or notebook) or an
+    External's function has none.
     """
-    return _buffers(*_replay(arrays, on_fail))
+    kept = os.environ.get(_KEPT_ENV)
+    graph = _content_key(arrays, on_fail) if kept and arrays else None
+    path = _kept_path(kept, graph) if kept and graph else None
+    if path is not None:
+        try:
+            stored = json.loads(path.read_text())
+            return BufferProjection(
+                {
+                    name: {c: BufferNeed(n) for c, n in needs.items()}
+                    for name, needs in stored.items()
+                }
+            )
+        except (OSError, ValueError, AttributeError):
+            pass
+    reports, conservative = _replay(arrays, on_fail)
+    result = _buffers(reports, conservative)
+    # a kept answer would skip the warning an opaque op gives under on_fail='warn'
+    if path is not None and not (conservative and on_fail == "warn"):
+        _keep(path, {name: dict(needs) for name, needs in result.read_buffers.items()})
+    return result
+
+
+_KEPT_ENV = "GRAPHED_PROJECTION_CACHE"
+# read once per process, so a distribution installed after the first projection is not seen
+_installed = functools.cache(_environment)
+
+
+def _kept_path(kept: str, graph: str) -> Path | None:
+    """Return the file keeping ``graph``'s answer under the code loaded now, if it can be kept."""
+    code = _code_digest()
+    return None if code is None else Path(kept, f"{_sha256_hex(graph.encode(), code)}.json")
+
+
+@functools.cache
+def _owned() -> frozenset[str]:
+    """Every file an installed distribution's RECORD lists; their versions key them instead."""
+    owned = set()
+    for dist in importlib.metadata.distributions():
+        base = str(dist.locate_file(""))
+        for line in (dist.read_text("RECORD") or "").splitlines():
+            owned.add(os.path.normpath(os.path.join(base, line.partition(",")[0])))
+    return frozenset(owned)
+
+
+def _code_digest() -> bytes | None:
+    """Digest the loaded module files no RECORD lists, ``None`` when the program has no file."""
+    if not isinstance(getattr(sys.modules.get("__main__"), "__file__", None), str):
+        return None
+    files = {
+        os.path.normpath(os.path.abspath(file))
+        for module in list(sys.modules.values())
+        # a module object whose __file__ names no file (torch.classes) carries no code of its own
+        if isinstance(file := getattr(module, "__file__", None), str) and os.path.isfile(file)
+    }
+    parts = []
+    for file in sorted(files - _owned()):
+        try:
+            parts += [file.encode(), hashlib.sha256(Path(file).read_bytes()).digest()]
+        except OSError:
+            return None
+    return _sha256_hex(*parts).encode()
+
+
+def _keep(path: Path, doc: object) -> None:
+    """Write ``doc`` to ``path`` whole or not at all; a failed write only loses the reuse."""
+    # builtin open keeps the default file mode, where mkstemp would hide the entry from other users
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "x") as handle:
+            json.dump(doc, handle)  # unsorted: a read-back keeps the replay's order
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _behavior_text(behavior: Mapping[Any, Any] | None) -> list[str]:
+    """Name each behavior entry's key and what it registers (an edited class keeps its name)."""
+    return sorted(
+        f"{[_named(p) for p in (k if isinstance(k, tuple) else (k,))]}={_named(v)}"
+        for k, v in (behavior or {}).items()
+    )
+
+
+def _named(value: object) -> str:
+    """Name ``value``: a string as is, else by module and qualname (a repr may hold an id)."""
+    if isinstance(value, str):
+        return value
+    kind = getattr(value, "__qualname__", type(value).__qualname__)
+    return f"{getattr(value, '__module__', '')}.{kind}"
+
+
+def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
+    """Return a digest of the recorded analysis ``arrays``' buffer projection is computed from.
+
+    The outputs' cone IR is independent of node ids but carries no forms, so the forms of every
+    source of the Session (each has an entry in the answer) and of each External the cone reaches
+    are digested beside it. ``None`` when an External's function has no file to key its code by.
+    """
+    session = arrays[0].session
+
+    def form_text(nid: int) -> bytes:
+        # the replay stands in another backend's form (a histogram's) by the External's input
+        form = session.form_of(nid)
+        tt = getattr(form, "tt", None)
+        text = ordered_form(tt.layout.form).to_json() if isinstance(tt, ak.Array) else ""
+        return f"{type(form).__name__}:{text}".encode()
+
+    with session._lock:
+        cone = session._store.cone(outputs=[a.node_id for a in arrays])
+        ir, landings = bytes(cone.serialize()), cone.node_map()
+        externals = sorted(
+            (landed[0], nid)
+            for nid in session._externals
+            if nid < len(landings) and (landed := landings[nid]) is not None
+        )
+    for _, nid in externals:
+        fn = session._externals[nid][0]
+        while isinstance(fn, CheckedExternal):
+            fn = fn.fn
+        code = getattr(fn, "__code__", None)
+        if code is not None and not os.path.isfile(code.co_filename):
+            return None
+    sources = sorted(
+        _sha256_hex(session.source_name(nid).encode(), form_text(nid))
+        for nid in session.source_ids()
+    )
+    behaviors = (
+        _behavior_text(ak.behavior),
+        _behavior_text(getattr(session.backend, "_behavior", None)),
+    )
+    return _sha256_hex(
+        b"graphed-projection-v1",
+        on_fail.encode(),
+        json.dumps(behaviors).encode(),
+        _installed(),
+        len(sources).to_bytes(8, "big"),
+        *(s.encode() for s in sources),
+        ir,
+        *(form_text(nid) for _, nid in externals),
+    )
 
 
 def _buffers(
