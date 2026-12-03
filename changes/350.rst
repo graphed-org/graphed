@@ -1,0 +1,6 @@
+.. under: 0.0.12 (unreleased)
+
+* A checkpoint store on xrootd can now write and read blobs and journal records. fsspec-xrootd
+  reports a missing path as a plain ``OSError``, has no ``pipe_file``, and needs ``start``/``end``
+  on ``cat_file``; the store writes through ``open`` when ``pipe_file`` is missing, reads with
+  ``start``/``end``, and counts a blob as missing only once a listing confirms it (#350).
