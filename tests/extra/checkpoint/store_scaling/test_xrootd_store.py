@@ -46,9 +46,8 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
         try:
             return bytes(super().cat_file(path, start=start, end=end, **kwargs))
         except FileNotFoundError as exc:
-            raise OSError(
-                f"File did not open properly: [3011] Unable to open file {path}"
-            ) from exc
+            message = f"[3011] Unable to open file {path}; No such file or directory"
+            raise OSError(f"Failed to open file: {message}") from exc
 
 
 class Unreachable(XrootdLike):
