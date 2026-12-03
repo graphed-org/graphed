@@ -82,7 +82,7 @@ def test_replay_refuses_an_unescaped_dollar_constant_naming_the_escape() -> None
         parse_call_template({"args": ["$up", "$0"]}, 1, allow_constants=True)
 
 
-@pytest.mark.parametrize("slot", ["$1_0", "$ 1", "$+1"])
+@pytest.mark.parametrize("slot", ["$1_0", "$ 1", "$+1", "$\uff11"])
 def test_a_slot_is_dollar_then_decimal_digits(slot: str) -> None:
     with pytest.raises(PreserveError, match=r"is not '\$<int>'$"):
         parse_call_template({"args": [slot]}, 11)

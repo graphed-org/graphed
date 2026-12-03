@@ -213,10 +213,11 @@ def _parse_entry(
     if allow_constants and isinstance(entry, str) and entry.startswith("$$"):
         return ("const", entry[1:])
     if isinstance(entry, str) and entry.startswith("$"):
-        if not entry[1:].isdecimal():  # int() would also take "$ 1", "$+1" and "$1_0"
+        digits = entry[1:]
+        if not (digits.isascii() and digits.isdecimal()):  # int() also takes " 1", "1_0", non-ASCII digits
             escape = f"; write '${entry}' for the constant {entry!r}" if allow_constants else ""
             raise PreserveError(f"call template slot {entry!r} is not '$<int>'{escape}")
-        i = int(entry[1:])
+        i = int(digits)
         if not 0 <= i < n_inputs:
             raise PreserveError(
                 f"call template slot {entry} out of range (node has {n_inputs} inputs)"
