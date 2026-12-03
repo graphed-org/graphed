@@ -12,7 +12,7 @@ codec and naming suffix.
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import os
 import shutil
 import warnings
@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from graphed.core import Partition
 from graphed.core.execution import Plan, Task, WorkerResources
+
+_LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from graphed.services import ServiceSpec
@@ -259,14 +261,27 @@ def commit_part(staged: str, path: str, **storage_options: Any) -> None:
 
 
 def remove_staging(directory: str, **storage_options: Any) -> None:
-    """Remove a staging directory and whatever an attempt left in it."""
+    """Remove a staging directory and whatever an attempt left in it.
+
+    A failure is logged, never raised: it must not fail or mask the task's outcome.
+    """
     fs, where = part_fs(directory, **storage_options)
-    if fs is None:
-        shutil.rmtree(where, ignore_errors=True)
-    else:
-        # as rmtree's ignore_errors: a failed cleanup must not fail or mask the task's outcome
-        with contextlib.suppress(OSError):
-            fs.rm(where, recursive=True)
+    try:
+        if fs is None:
+            shutil.rmtree(where)
+            return
+        # each entry by itself, deepest first: some backends' rm(recursive=True) cannot remove a
+        # directory (fsspec-xrootd treats it as a file)
+        found = fs.find(where, withdirs=True, detail=True)
+        for path in sorted(found, key=lambda path: path.count("/"), reverse=True):
+            if found[path]["type"] == "directory":
+                fs.rmdir(path)
+            else:
+                fs.rm_file(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _LOG.warning("could not remove staging directory %s: %s", directory, exc)
 
 
 # ---- the partitioned-source protocol (read side of the base) ------------------------------------
