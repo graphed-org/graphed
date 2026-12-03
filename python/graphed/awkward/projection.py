@@ -556,7 +556,8 @@ def _code_digest() -> bytes | None:
     files = {
         os.path.normpath(os.path.abspath(file))
         for module in list(sys.modules.values())
-        if isinstance(file := getattr(module, "__file__", None), str)
+        # a module object whose __file__ names no file (torch.classes) carries no code of its own
+        if isinstance(file := getattr(module, "__file__", None), str) and os.path.isfile(file)
     }
     parts = []
     for file in sorted(files - _owned()):

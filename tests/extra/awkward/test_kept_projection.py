@@ -365,3 +365,14 @@ def test_a_stale_entry_fails_loudly_and_names_the_cache(kept: Path, tmp_path: Pa
     stored.write_text(json.dumps({"Events": {"x": "data"}}))
     with pytest.raises(StageError, match="GRAPHED_PROJECTION_CACHE"):
         run()
+
+
+def test_a_module_whose_file_names_no_file_still_keeps(
+    kept: Path, replays: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    named = types.ModuleType("kept_named")
+    named.__file__ = "_nowhere.py"
+    monkeypatch.setitem(sys.modules, "kept_named", named)
+    project_buffers_many(_outputs())
+    project_buffers_many(_outputs())
+    assert replays == [1]
