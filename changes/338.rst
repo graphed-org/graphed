@@ -1,9 +1,0 @@
-.. under: 0.0.12 (unreleased)
-
-* ``run_resumable`` journals and dead-letters each task under the key ``resumable`` gives it, under
-  its own salt, instead of ``DurablePlan.task_id``, so a rebuilt plan whose process differs only in
-  the source frames it ships (a comment line moved) reuses every task. ``DurablePlan.task_id`` is
-  unchanged. Journals written by earlier versions are not reused: the first resume after upgrading
-  recomputes every task once. A plan ``resumable`` refuses (an already-resumable process,
-  ``services`` whose process does not declare ``checkpointable``, a process or ``codec`` that cannot
-  be keyed) is refused with ``TypeError`` before any store I/O (#338).

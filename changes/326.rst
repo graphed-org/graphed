@@ -1,4 +1,0 @@
-.. under: 0.0.12 (unreleased)
-
-* A recorded External's payload bytes are shared by every node that records an equal payload, so
-  the graph holds one copy (#326).

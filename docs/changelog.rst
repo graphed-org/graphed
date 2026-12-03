@@ -4,6 +4,423 @@ What changed
 Newest release first. Numbers in parentheses are the pull requests on
 `graphed-org/graphed <https://github.com/graphed-org/graphed>`_.
 
+0.0.12
+------
+
+Large chunks, lower memory
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+* Writing parts no longer holds every part of a task in memory: ``aggregate_plan(writes=)`` writes
+  each part as soon as its values are computed, so a task holds one part's array at a time; a part
+  is written under a per-attempt ``.graphed-staging-*`` directory of its destination and takes its
+  final name only once the task, ``reduce`` included, has succeeded (#343).
+* Building and running a plan holds less memory: no plan decodes every fused stage's members up
+  front. ``GraphStore.nodes(members=False)`` leaves them out, and ``GraphStore.stage_members(id)``
+  decodes one stage's. Building an aggregate, join or shuffle plan now decodes its IR once, without
+  members. A task decodes each stage's members just before evaluating it and drops them afterwards,
+  so neither the driver nor a worker holds every stage's members (#336).
+* A task ships its source frames as one compressed ``graphed.execute.PackedFrames`` blob and
+  decodes them only when it fails, so a worker that never fails never unpickles them (#336).
+* A task holds less memory while it runs: each ready node nearest an output runs first, so a later
+  output's short branch off a long chain runs as soon as its input exists and that input is freed
+  early; ``evaluate_ir`` used the IR's own order, which kept every such input live to the end of the
+  task (#317).
+* Recording a graph holds less per node: the store keeps one copy of each node's key (no second
+  copy in its intern table, a boxed payload descriptor), compiling runs only dead-code elimination
+  under the store lock and copies no arena, and a Session shares each distinct params mapping,
+  source line and row set between the nodes that hold it. ``head``, sampled ``materialize`` and
+  materialize's chunk-pairing checks walk the cone of their arrays instead of decoding the whole
+  graph. The compiled IR is unchanged. A recorded op's params are now a read-only mapping (#341).
+* Recording with a large behavior, such as coffea's NanoAOD one, uses far less memory per node:
+  ``gak.where`` with a 1372-entry behavior drops from 54.5 KiB to 3.7 KiB per call. A recorded node
+  keeps its backend's behavior object rather than the copy awkward merges for each result (#297).
+* Recording that grows an option-typed record one field at a time (``x[name] = v`` on a ``var *
+  ?record``, as a sort then ``ak.mask`` leaves it) uses far less memory: it no longer keeps a copy
+  of every field per recorded node. ``ak.with_field`` re-wraps each field over the same content, and
+  recorded forms now share those wrappers. At 1000 fields the retained forms drop from 235 MB to a
+  few MB per universe, and the forms and outputs are unchanged (#282).
+* A graph that records one correction or model many times holds one copy of its bytes: every node
+  that records an equal payload shares them (#326).
+* The payloads a Session recorded are released with the Session instead of living for the rest of
+  the process (#328).
+* A graph that loads one correction file several times holds a single copy of it while it records
+  (#332).
+* A process that records several analyses no longer keeps earlier ones' correction sets and models
+  alive: when a Session is gone, the process-wide content-hash memo and payload-file cache drop its
+  payloads (#333).
+* Column projection holds less memory: its replay drops each node's reporting typetracer once the
+  last node that reads it has replayed, instead of holding one per node for the whole replay (#318).
+
+Faster recording, reduction and projection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+* Reduction time grows linearly with graph size, including a wide fan-in (#289). Saturation uses
+  egg's simple scheduler, so it takes the same few passes at any size rather than one more per
+  doubling, and egg is now 0.11, whose parent lists hold ids rather than a copy of a k-ary node per
+  child. Saturation no longer stops at egg's 5 s wall clock, so the reduced IR cannot depend on
+  machine speed; it is otherwise unchanged.
+* Building a record one field at a time (``rec[name] = value``, ``gak.with_field``) records in time
+  close to linear in the number of fields, and column projection replays it the same way: on a
+  typetracer, awkward's ``with_field`` now runs over only the fields the call changes, and the
+  others are kept as they were. Forms, plans and projections are unchanged. Adding 2000 fields to
+  a jagged selection records in 1.2 s instead of 13.7 s (#286).
+* Running a graph that builds a record one field at a time is several times faster: adding 2000
+  fields to a jagged selection runs in 2.0 s instead of 14.8 s, and to an option-typed one in 1.4 s
+  instead of 37.2 s. On real arrays, as on a typetracer (#286), awkward's ``with_field`` runs over
+  only the fields the call changes, wherever awkward's call leaves the layers above the record as
+  they were; elsewhere awkward's own call runs. Values and types are awkward's (#304).
+* Recording many systematic universes is faster and holds less: a Session infers an op's form once
+  per distinct (op, parameters, input forms), as its backend's optional ``op_key`` names them, and
+  every node of that key shares the one form. An inference warning is emitted once per key, not per
+  site (#324).
+* ``AwkwardBackend.op_key`` keys a form by its structure, a wide inferred record by identity, and
+  the behavior registries by size: registering a behavior partway through a recording is seen, while
+  replacing a registered entry is not supported (#324).
+* Column projection of a graph with many systematic universes is several times faster, with the same
+  result: it evaluates one node per Session memo entry and replays what that node touched on the
+  entry's other nodes (#330).
+* Recording arithmetic and ``filter`` on an array class whose ``__getattr__`` answers ``_`` names,
+  such as coffea's, no longer pays an attribute lookup and its error message at every op: an operand
+  is told from a universe container by its class (#322).
+* ``graphed.head`` is faster on a large graph: it projects a source's columns once per call instead
+  of on every widening round (#319).
+* ``graphed.head`` reads at least 32 entries in its first round, staying within each source's first
+  partition until that partition runs short (#319).
+
+A second run skips the projection replay
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+* A second run of the same analysis skips the projection replay when ``GRAPHED_PROJECTION_CACHE``
+  names a directory: ``graphed.awkward.project_buffers_many`` keeps its answer there under a key of
+  the outputs' recorded graph, the forms of their sources and Externals, the behaviors, the
+  installed distributions and the contents of every loaded source file no distribution's
+  ``RECORD`` lists, so any change to those replays. A REPL or notebook keeps nothing; an unreadable
+  or corrupt entry replays; entries are plain JSON written whole. A ``StageError`` raised on a
+  column the read left out names ``GRAPHED_PROJECTION_CACHE`` (#345).
+
+Resuming survives an edit that changes nothing computed
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+* Editing a comment no longer re-runs every task of a ``run_resumable`` run: a rebuilt plan whose
+  process differs only in the source lines it ships reuses every journaled task. Each task is
+  journaled and dead-lettered under the key ``resumable`` gives it, under its own salt, instead of
+  ``DurablePlan.task_id``. ``DurablePlan.task_id`` is unchanged. Journals written by earlier
+  versions are not reused: the first resume after upgrading recomputes every task once. A plan
+  ``resumable`` refuses (an already-resumable process, ``services`` whose process does not declare
+  ``checkpointable``, a process or ``codec`` that cannot be keyed) is refused with ``TypeError``
+  before any store I/O (#338).
+* Editing a comment no longer recomputes every block of a ``run_shuffle_resumable`` join or shuffle:
+  a rebuilt plan whose stages differ only in the source lines they ship (or another zlib build)
+  reuses every block. Each block is journaled under the key ``resumable`` gives it, under its own
+  salt. Journals written by earlier versions are not reused: the first resume after upgrading
+  recomputes every block once. It now refuses, with ``TypeError`` before any store I/O, a plan whose
+  stages ``resumable`` refuses to key (#339).
+* A value built with ``ak.concatenate`` now hashes and writes as the same bytes in every process, so
+  checkpoints, resumable task keys, replay-input captures, bundle datasets, shuffle blocks and a
+  varied write's record types match from one run to the next. ``ak.concatenate`` returns an array's
+  parameters in ``PYTHONHASHSEED`` order (scikit-hep/awkward#4570 proposes the fix upstream), and
+  each of these encoders now writes form parameters in key order (#238).
+
+``reduce`` gets one value per output it was asked for
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+* ``aggregate_plan``'s ``reduce`` (and ``join_plan``'s, and so a collated plan's) receives one
+  value per output passed, in the order passed, at every ``opt_level``. Outputs that compile to one
+  node, such as the same Array twice or ``x + y`` beside ``y + x``, are evaluated once and the
+  value repeated; before, ``reduce`` got one value for them and could not tell which positions
+  merged (#228). ``CompiledGraph.requested`` holds the asked-for outputs' ids in order, and a
+  hook that reads values by position reads them at an output's first index there.
+  graphed-histogram before 0.0.9 reads fills at compiled positions: where outputs merge, its
+  plans now raise, naming the upgrade, instead of reading the wrong fills. Use
+  ``graphed-histogram>=0.0.9`` with this release.
+
+Event contexts
+~~~~~~~~~~~~~~
+* An event context takes item assignment: ``events["sel_jets"] = jets`` adds a collection and
+  ``events["Muon"] = events.Muon[mask]`` replaces one, with an array or a ``Varied`` computed from
+  that context, which keeps its universes. ``gak.with_field(events, value, name)`` returns a new
+  context carrying it. A value from another Session or another context, or carrying a family the
+  context has not registered, is refused with the spelling that works, and any other ``gak``
+  function handed a context raises ``GraphedTypeError`` instead of ``AttributeError: _site``
+  (#221).
+* A field list read through an event context, ``events[["Jet", "MET"]]``, reads the collections
+  the context holds: a ``graphed.vary(..., collections=...)`` shift is varied in its universes
+  instead of silently nominal, and an assigned name is found (#222).
+* ``events[name, field] = value`` (or a longer field path) on an event context assigns collection
+  ``name`` with that field replaced, as ``events[name] = gak.with_field(events[name], value,
+  field)`` does, instead of refusing; plain and varied values work alike (#229).
+* ``x[field] = varied`` on an unvaried deferred array makes ``x`` the container of universes, as
+  ``x = gak.with_field(x, varied, field)`` does, instead of refusing; a field path works the same.
+  Only ``x`` changes: a ``Varied`` or event context built from it keeps its own proxy, for a plain
+  value too, which used to move them (#227).
+* ``graphed.nominal``, ``graphed.universe`` and ``graphed.member_of`` on a ``Varied`` return a
+  proxy of its member, not the member object itself, so assigning a field into the universe they
+  return (``n = graphed.nominal(v); n["f"] = x``) no longer changes the container (#231). Two
+  reads of one universe are two objects of one node: compare them by ``.node_id``, not ``is``.
+  ``Varied.apply`` hands its function the same kind of proxy.
+* An event context's ``fields``, ``dir()`` and ``gak.fields`` list the names assigned on it, after
+  the record's own fields and in assignment order, a replaced name keeping its place, as awkward
+  lists them; derived, projected, varied and ``with_field`` contexts do the same (#237).
+* A call fanned out over ``Varied`` operands keeps their event context wherever the operands sit:
+  ``ak.zip({"pt": jets.pt, "eta": jets.eta})`` over varied fields can be assigned back into the
+  events (``events["sel"] = ...``), as its labels and tags already followed the nested operands
+  (#264).
+* ``graphed.systematics.weight(ctx)`` returns a proxy of the registry's ambient weight, so
+  assigning a field into it, or into one of its universes, no longer changes what later reads
+  return (#299). An event context's ``universe``/``nominal`` stays one projected context: a
+  collection assigned into it is seen by later reads of that universe and by nothing else, now
+  stated in ``universe``'s docstring.
+
+Models and corrections
+~~~~~~~~~~~~~~~~~~~~~~
+* A JAX payload's content hash no longer depends on Python function names, the exported one's or a
+  nested ``jax.jit`` function's: the same computation exported from a renamed function or a lambda
+  is one payload (#225). JAX content hashes change with this release, so a saved plan with a JAX
+  ``External`` recorded by an earlier graphed fails a bundle export's payload-integrity check;
+  record it again.
+* An XGBoost booster that stores feature names evaluates inside a graph, as it
+  predicts eagerly, instead of failing with "data did not contain feature names" (#232).
+* An XGBoost call whose feature count differs from the model's raises ``PreserveError``;
+  too few columns used to predict silently, reading the absent ones as missing (#232).
+* An XGBoost or JAX External on a partition with zero rows gives zero rows of the model's output
+  type instead of failing: XGBoost predicted shape ``(0, 0)`` for an empty matrix, and a
+  ``jax.export`` batch dimension refuses zero rows, so JAX answers from the export's output shape
+  (#241).
+* A model External whose model returns several outputs gives its first output, one value per
+  event, in the JAX, PyTorch and TensorFlow plugins, as ONNX already did. Before, JAX and
+  TensorFlow stacked the outputs into a leading axis (one row per output instead of per event)
+  and PyTorch raised ``AttributeError``. An output that is a dict, or whose first output is
+  itself a tuple, raises ``PreserveError`` naming it, instead of a numpy conversion error (#244).
+* A PyTorch model whose output or weights are bfloat16 or float8 runs; numpy has neither dtype, so
+  the output is cast to float64 before conversion and the content hash reads the weights' raw
+  bytes (unchanged for every other dtype) (#246).
+
+* A type declared downstream of ``gak.apply_correction`` or a model External no longer refuses the
+  executed value over a leaf parameter such as NanoAOD's ``typename``: the recorded type carries
+  none of an input's leaf parameters, matching the value computed. List-level parameters every input
+  shares are kept, as the value keeps them (#248).
+* A PyTorch model whose weights are bfloat16 or float8 gets its inputs in their own dtype, not
+  rounded to the weights' dtype: numpy has neither, and such a model upcasts inside ``forward``.
+  A weight dtype numpy has is still the input dtype, as TorchScript needs. ``params={"input_dtype":
+  "<torch dtype>"}`` names the input dtype outright, and is part of the node. A bfloat16 or float8
+  model whose ``forward`` takes its weights' dtype as is now raises torch's dtype mismatch until
+  it declares ``input_dtype`` (#252).
+* A preserve plugin's ``record_external`` with no ``output_type=``, ``output_dtype`` or stated
+  shape records the type of one ``evaluate`` on length-zero inputs, as an undeclared
+  ``graphed.apply`` does, and checks every value against it; before, it recorded the first input's
+  type and checked nothing. Where ``evaluate`` cannot run on no rows, or gives no array of a known
+  type there, the call warns at your line, ``could not infer the type of the '<kind>' plugin
+  (...); pass output_type=``, and keeps the first input's type unchecked. A plugin whose value
+  is no array, such as the histogram plugin, sets ``ExternalPlugin(array_value=False)`` and is
+  neither inferred nor warned about (#253).
+* Two Externals with one payload and the same params, recorded on inputs of different shapes (a
+  correction on flattened and on jagged jets), no longer raise ``OutputTypeError``: each checks its
+  value against its own type claim. A plan ships their shared payload once (#308).
+* A correction evaluated by correctionlib main (after cms-nanoAOD/correctionlib#357) is no longer
+  refused with ``OutputTypeError``: its recorded type is the one the installed correctionlib gives
+  its inputs, found by calling the correction plugin on their typetracers. A ``systematic=`` call on
+  an option-typed input is no longer refused either. A correction over inputs it cannot take (a
+  string array), or whose value's type depends on the inputs' length (a jagged ``systematic=``
+  input, an ``(n, 1)`` array beside an ``(n,)`` one), is refused at the recording line rather than
+  when it runs. A plugin's ``value_form`` states its value's type this way (#310).
+* A correction call's constant whose kind its input's declared type rejects (an ``int`` or
+  ``bool`` for a ``real`` input, a ``float`` for an ``int``, anything but a ``str`` for a
+  ``string``, including a ``systematic=`` call on a correction whose first input is not a
+  string) is refused with ``GraphedTypeError`` at the recording line, as correctionlib refuses
+  it; it used to fail when the node ran (#311).
+
+A function awkward cannot trace needs no ``output_type=``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``graphed.apply``/``map`` no longer needs ``output_type=`` for a function the typetracer cannot
+  trace (numpy on ``ak.to_numpy``, a numba kernel, a model): its type comes from one call on
+  length-zero arrays of its inputs' forms. A function that fails on empty input, or returns an
+  ``unknown``-typed empty result, still warns, and the warning names both failures (#245).
+
+An inferred type is checked like a declared one
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* A value whose type differs from the inferred one raises ``StageError`` (cause
+  ``OutputTypeError``) at the recording line, a function that reduces to a scalar included. Before, a wrongly inferred type passed silently and
+  mislabelled everything downstream. A type that depends on the data, such as a dtype that widens
+  with content, is one such case: declare it with ``output_type=`` (#245).
+
+A complex output is refused, not truncated
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* A model External whose output is complex, from any plugin, or a PyTorch output with no float64
+  cast (quantized, bit or sub-byte), raises ``PreserveError`` naming its dtype, as does a PyTorch
+  model with a quantized weight, whose raw bytes omit its scale. A complex output used to be cast
+  to float64, silently dropping the imaginary part, with only a numpy ``ComplexWarning`` (#246).
+
+A model External records the row shape its payload states
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* A built-in model External (ONNX, XGBoost, JAX, TensorFlow, PyTorch, Triton, and
+  ``gak.onnx_inference``) records one ``float64`` value per event, with no option, or
+  ``k * float64`` when the model's output is ``k`` wide. It used to record its inputs'
+  structure, so an option-typed input recorded ``?float64``, and a multi-class or multi-output
+  model recorded ``float64`` (#250).
+* The width comes from what the content hash already parses. For XGBoost that is the objective
+  and ``num_class`` or ``num_target``; for ONNX, the first output's static dims; for JAX, the
+  export's first output aval; for TensorFlow, a single-output model's ``output_shape``. Record
+  time is unchanged. A model whose payload states no width (PyTorch, Triton, a symbolic ONNX
+  dim) records one value per event and checks only its leaves' dtype, as before.
+
+A built-in plugin's value is checked against its whole recorded type
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* When a model states its width, a value that disagrees with the recorded type raises
+  ``StageError`` (cause ``OutputTypeError``) at the recording line. So do a correction's value
+  and a caller's ``form=`` in ``Session.record_external``. Before, only the leaf dtype was
+  checked, and a wrong structure passed silently. A user plugin's ``output_dtype`` is still a
+  leaf check, and a plugin that declares neither stays unchecked (#250).
+
+XGBoost UBJSON models and model paths
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The XGBoost plugin takes a UBJSON model (``Booster.save_model("m.ubj")``, the default of
+``Booster.save_raw``) as well as JSON and gzipped JSON. A booster saved as ``.ubj`` and as
+``.json`` has the same content hash: a UBJSON float32 reads as the shortest decimal that
+round-trips it, which is what XGBoost's JSON writer prints. A payload in none of the three
+formats is refused by name. ``record_external`` takes a model file path as the payload as well as
+its bytes. A path is read once per (path, mtime, size) and records the same node as its bytes,
+as the gak ONNX and correction builders already do.
+
+ak.* on deferred arrays takes awkward's keywords at their defaults
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* Every ``gak`` function, and the ``ak.*`` call that dispatches to it, now takes each defaulted
+  keyword of its ``ak`` function that it lacked, at ak's default: ``behavior=None``,
+  ``attrs=None``, ``highlevel=True``, and others such as ``ak.zip``'s ``right_broadcast`` and
+  ``ak.where``'s ``mergebool``. Code that forwards them, like ``vector.zip``, now runs deferred. A
+  non-default value raises ``GraphedTypeError`` naming the keyword, where it used to raise
+  ``TypeError`` (#256).
+* A ``behavior=`` mapping is accepted when the session already applies every entry, from the
+  backend's ``AwkwardBackend(behavior=...)`` or from awkward's registry. Otherwise it is refused
+  with what to do: register it with awkward (``vector.register_awkward()``) or pass it to
+  ``AwkwardBackend``. The backend, not the call, owns behavior.
+
+PyTorch input layout
+~~~~~~~~~~~~~~~~~~~~
+
+The PyTorch plugin takes ``params={"order": "F"}`` to feed the model a column-major input matrix,
+the strides a pandas-fed ``torch.FloatTensor(df.to_numpy())`` has. torch keeps numpy's strides and
+its matrix multiply rounds by layout, so this reproduces such an evaluation bit for bit. The order
+is a recorded param, so the two layouts are two nodes; the row-major default (no ``order``) is
+unchanged.
+
+An event context can be masked, and ``.mask[...]`` works on deferred arrays
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``ak.mask(events, condition)``, ``gak.mask(events, condition)`` and
+  ``events.mask[condition]`` return a context with the same rows and registrations. Each of its
+  reads comes back masked, as ``ak.mask`` on the event record gives it. Item assignment,
+  filtering, ``graphed.vary`` and writes keep working on it. A ``Varied`` condition masks each
+  universe by its own condition (#259).
+* ``x.mask[condition]`` on a deferred array (or a container of universes) is
+  ``ak.mask(x, condition)``, as on an awkward array. A record field named ``mask`` stays a field,
+  on an array and on a context.
+
+A per-chunk function may return a string or bytes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``graphed.apply``/``map`` whose function returns a Python ``str`` or ``bytes`` per chunk (a JSON
+  summary for ``PartWrite`` metadata, say) is typed as a scalar string or bytes, inferred from its
+  length-zero call or declared as ``output_type="scalar string"``/``"scalar bytes"``. Any
+  ``"scalar <type>"`` declaration names a primitive dtype, string or bytes (#260).
+* An input of a regular dimension whose size is unknown at record time gets no length-zero call,
+  since a size-0 stand-in would infer the wrong size; the warning says so (#260).
+
+A scalar among a gak function's array operands broadcasts as in awkward
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``ak.zip``, ``ak.cartesian``, ``ak.broadcast_arrays`` and ``ak.concatenate`` (inner axis) take a
+  Python or numpy scalar in any operand position, as ``ak.where`` and ``ak.with_field`` already
+  did: ``ak.zip({"px": px, "mass": 0})`` gives the type eager awkward gives. Before, they raised
+  ``AttributeError``. ``ak.concatenate`` along the row axis, and ``ak.corr``/``covar``/
+  ``linear_fit``/``mask`` (which awkward refuses a scalar), raise ``GraphedTypeError`` naming the
+  operand (#262).
+
+Arithmetic on records matches eager awkward to the last bit
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* A plan's value of a binary op over a named record or list, such as vector's ``a + b``, now equals
+  eager awkward to the last bit: the op is recorded with an ``ordered`` param, so the optimizer no
+  longer swaps its operands or merges it with ``b + a``, whose behavior overload need not be bitwise
+  commutative. Numeric twins still merge. A backend says which ops these are through an optional
+  ``ordered_operands(op, inputs)`` (#263).
+
+A deferred awkward array answers ``.layout``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``a.layout`` is the typetracer layout of the recorded type, as dask-awkward answers it, so
+  ``vector.awk(vector.zip({...}))`` on deferred fields works and materializes as eager does. Every
+  value read off the layout (``len``, ``to_list``, ``np.asarray``, iteration, a leaf element) raises
+  or gives awkward's unknown marker. A ``Varied`` answers the layout its universes share and
+  refuses by name when their forms differ (#267).
+
+An ``output_type`` may name a regular size unknown at record time
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``graphed.apply``/``map`` accept the type ``gak.to_regular`` records, ``## * float64``, as an
+  ``output_type``, as a type object or a string. The unknown size fits each chunk's own size;
+  everything else in the declaration is still compared, and a known size stays strict (#270).
+* awkward also prints an unknown *length* as ``##``, so ``output_type=x.typestr`` now declares an
+  extra regular dimension; pass ``x.type.content`` instead (#270).
+
+A value cut by a context's mask is in that context's rows
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``events[cut]["name"] = f(x[cut])``, where ``x`` and the row mask ``cut`` are read through
+  ``events``, assigns the value as it is instead of cutting it a second time: in either order of
+  the two cuts, for a ``Varied`` value or mask, and under a second cut on top (#280).
+* A 1-d mask is taken as a row mask only for that assignment, so a mask over a flattened array
+  changes nothing else. A value cut by a different mask is re-indexed by the context's mask, as
+  before.
+* ``events[cut]`` derived again after an assignment on ``events`` holds the same rows as the
+  first ``events[cut]``, so values read through either combine.
+* A derived context records a collection's cut only when that collection is read.
+
+Other changes
+~~~~~~~~~~~~~
+* The README opens with a quick look: a ROOT file in through ``uproot.graphed``, a filled
+  ``hist.Hist`` out of ``graphed.materialize(h)``. It needs uproot 5.7.7, hist 2.12 and
+  graphed-histogram 0.0.8 or later (#217).
+* ``graphed.apply(fn, x, output_type=...)`` with a lambda or closure ``fn`` runs on a process
+  pool; the declared-type check no longer stops ``fn`` from being shipped by value (#218).
+* ``str()``, ``print()``, ``"%s" %`` and f-strings or ``format()`` without a spec describe a
+  deferred value (an array, a whole-array reduction such as ``gak.sum(x)``, a single record such
+  as ``events[0]``, or a ``Varied`` of them) as its ``repr()`` does. A format spec
+  (``f"{x:.3f}"``, ``format(x, "d")``) asks for the calculated value and raises
+  ``DeferredTypeError`` at the user's line, as ``float()`` and ``"%f" %`` do; on an array it used
+  to raise a plain ``TypeError`` (#219, #313).
+* ``graphed.materialize`` no longer returns wrong rows past the first partition for an op whose
+  operands pair chunk by chunk (a coffea cross-reference): it evaluates such an op partition by
+  partition. A backend declares these ops with ``rows_unaligned(op, params)``, replacing
+  ``AwkwardBackend.unaligned_ops``, so it can exempt one behavior method (a coffea cross-reference's
+  ``_apply_global_index``) rather than every ``method`` op. An ``entries=`` or ``head()`` sample
+  spanning partitions refuses such an op, and so does ``materialize`` when it sits downstream of a
+  reduction, exchange or join, where it returned a wrong whole-dataset value (#233).
+* A declared ``output_type=`` that lists parameters or record fields in another order than the value
+  no longer fails the run-time check: types are compared as awkward compares them, not by the
+  printed string, and every parameter still counts (#236).
+* ``x["a", "b"]`` on a deferred awkward array, a ``Varied`` or an event context reads the nested
+  field ``x["a"]["b"]``, as awkward does. A tuple key's field names select fields and its other
+  members slice: ``x[:, "a"]`` and ``x["a", :, 0]`` equal eager awkward, while a member that
+  consumes the partitioned axis (``x["a", 0]``) keeps the existing axis-0 refusal. A field list
+  followed by a field name (``x[["a", "d"], "b"]``) is refused by name (#257).
+* ``graphed.apply(fn, ..., partition=True)`` and ``Array.map(fn, partition=True)`` call ``fn`` with
+  ``partition=``, the ``Partition`` (``uri``, ``tree``, resolved entry range) of the chunk each
+  task runs on, on every runner, so a per-file constant can be read from the file's path. The
+  request is part of the node's identity. It needs ``output_type=``; inputs read from several
+  sources, or past a repartition, a join or a whole-dataset reduction, are refused at the call,
+  and a whole-source ``materialize()`` refuses one at the recording line, while
+  ``materialize(partition=)`` and ``graphed.debug.run``/``replay`` hand it the partition (#285).
+* ``graphed.head``, ``graphed.materialize(entries=)`` and ``graphed.debug.trace`` hand a
+  ``partition=True`` function the partition they read: the first partition, cut to the entries
+  read. They used to give it none, so anything downstream of such a function raised. First
+  entries that span several partitions are refused, as they are for an op that pairs its operands
+  chunk by chunk (#306).
+* ``gak.nan_to_num(x, nan=-0.0)`` (and ``np.nan_to_num`` on a deferred awkward array) fills NaNs with
+  ``-0.0`` as ``ak.nan_to_num`` does; the negative zero was dropped as the default and filled
+  ``+0.0`` (#342).
+
 0.0.11
 ------
 

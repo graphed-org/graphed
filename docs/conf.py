@@ -11,7 +11,7 @@ import shutil
 
 project = "graphed"
 author = "graphed-org"
-release = "0.0.11"
+release = "0.0.12"
 
 extensions = [
     "sphinx.ext.autodoc",
