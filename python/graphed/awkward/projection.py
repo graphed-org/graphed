@@ -17,6 +17,7 @@ been reduced (it replays the ops, which a fused stage contains unchanged).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -492,33 +493,37 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     per output.
 
     With ``GRAPHED_PROJECTION_CACHE`` naming a directory, the answer is kept there under a key of
-    everything it is computed from (each output's recorded graph, its sources' forms, ``on_fail``
-    and the installed distributions), and a later run with the same key reads it back instead of
-    replaying. A key that misses a change (an editable install's edited behavior code) reads a
-    superset of the columns, or a column too few, which the read then raises on.
+    everything it is computed from (each output's recorded graph, its sources' forms, the
+    behaviors, ``on_fail`` and the installed distributions), and a later run with the same key
+    reads it back instead of replaying. A key that misses a change (an editable install's edited
+    behavior code) reads a superset of the columns, or a column too few, which the read then
+    raises on.
     """
     kept = os.environ.get(_KEPT_ENV)
     key = _content_key(arrays, on_fail) if kept and arrays else None
-    if key is not None:
-        path = Path(kept, f"{key}.json")  # type: ignore[arg-type]
+    path = Path(kept, f"{key}.json") if kept and key else None
+    if path is not None:
         try:
             stored = json.loads(path.read_text())
-        except (OSError, ValueError):
-            pass
-        else:
             return BufferProjection(
                 {
                     name: {c: BufferNeed(n) for c, n in needs.items()}
                     for name, needs in stored.items()
                 }
             )
-    result = _buffers(*_replay(arrays, on_fail))
-    if key is not None:
+        except (OSError, ValueError, AttributeError):
+            pass
+    reports, conservative = _replay(arrays, on_fail)
+    result = _buffers(reports, conservative)
+    # a kept answer would skip the warning an opaque op gives under on_fail='warn'
+    if path is not None and not (conservative and on_fail == "warn"):
         _keep(path, {name: dict(needs) for name, needs in result.read_buffers.items()})
     return result
 
 
 _KEPT_ENV = "GRAPHED_PROJECTION_CACHE"
+# read once per process, so a distribution installed after the first projection is not seen
+_installed = functools.cache(_environment)
 
 
 def _keep(path: Path, doc: object) -> None:
@@ -526,19 +531,38 @@ def _keep(path: Path, doc: object) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    except OSError:
+        return
+    try:
         with os.fdopen(fd, "w") as handle:
-            json.dump(doc, handle, sort_keys=True)
+            json.dump(doc, handle)  # unsorted: a read-back keeps the replay's order
         os.replace(tmp, path)
     except OSError:
-        pass
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _behavior_text(behavior: Mapping[Any, Any] | None) -> list[str]:
+    """Name each behavior entry's key and what it registers (an edited class keeps its name)."""
+    return sorted(
+        f"{[_named(p) for p in (k if isinstance(k, tuple) else (k,))]}={_named(v)}"
+        for k, v in (behavior or {}).items()
+    )
+
+
+def _named(value: object) -> str:
+    """Name ``value``: a string as is, else by module and qualname (a repr may hold an id)."""
+    if isinstance(value, str):
+        return value
+    kind = getattr(value, "__qualname__", type(value).__qualname__)
+    return f"{getattr(value, '__module__', '')}.{kind}"
 
 
 def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
     """Return a digest of what ``arrays``' buffer projection is computed from, or ``None``.
 
     Each node digests its op, params and inputs' digests, a source or External its form, so the
-    key depends on the recorded graph's content, never on node ids. ``None`` when a param or a
-    param has no JSON text.
+    key depends on the recorded graph's content, never on node ids; every source of the Session
+    is keyed, since each has an entry in the answer. ``None`` when a param has no JSON text.
     """
     session = arrays[0].session
 
@@ -571,7 +595,20 @@ def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
         ]
     except _UnkeyableError:
         return None
-    return digest("graphed-projection-v1", on_fail, len(ak.behavior), _environment(), *outputs)
+    sources = sorted(str(source(nid)) for nid in session.source_ids())
+    behaviors = (
+        _behavior_text(ak.behavior),
+        _behavior_text(getattr(session.backend, "_behavior", None)),
+    )
+    return digest(
+        "graphed-projection-v1",
+        on_fail,
+        *behaviors,
+        _installed(),
+        len(sources),
+        *sources,
+        *outputs,
+    )
 
 
 class _UnkeyableError(Exception):
