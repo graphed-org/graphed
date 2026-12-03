@@ -187,7 +187,8 @@ class FsspecStore:
 
     def _records(self, pattern: str) -> list[Any]:
         # the root is escaped because a user's path is data, not glob syntax
-        paths = sorted(self.fs.glob(pattern))
+        found = self.fs.glob(pattern, detail=True)
+        paths = sorted(found)
         if not paths:
             return []
         # async fsspec (2025.9 and older) returns a failed read in the list whatever on_error says
@@ -198,9 +199,9 @@ class FsspecStore:
         with _RECORDS_LOCK:
             missing = [path for path, key in zip(paths, keys, strict=True) if key not in _RECORDS]
         if missing:
-            data = self.fs.cat_ranges(
-                missing, [None] * len(missing), [None] * len(missing), **opts
-            )
+            # bounds from the listing: fsspec-xrootd's vector read cannot take None
+            ends = [found[path]["size"] for path in missing]
+            data = self.fs.cat_ranges(missing, [0] * len(missing), ends, **opts)
             for raw in data:
                 if isinstance(raw, Exception):
                     raise raw

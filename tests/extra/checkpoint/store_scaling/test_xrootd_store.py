@@ -8,11 +8,14 @@ from typing import Any, ClassVar
 
 import pytest
 
-from graphed.checkpoint import FsspecStore, Store
+from graphed.checkpoint import FsspecStore, Store, resumable, run_resumable
+from graphed.checkpoint.resume import _Resumable
+from graphed.core import DurablePlan, OpSpec, Partition, SequentialRunner
 
 fsspec = pytest.importorskip("fsspec")
 from fsspec.implementations.memory import MemoryFile, MemoryFileSystem  # noqa: E402
 from fsspec.registry import _registry  # noqa: E402
+from fsspec.spec import AbstractFileSystem  # noqa: E402
 
 _DATA = b"hello world" * 100
 
@@ -44,12 +47,15 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
     """The memory filesystem with fsspec-xrootd 0.5.5's semantics.
 
     ``info``, ``ls`` and ``cat_file`` of a missing path raise a plain ``OSError`` (errno ``None``)
-    with the server's ``[3011]`` text; ``cat_file`` requires ``start`` and ``end``; ``pipe_file``
-    is not implemented; a file opened for writing fills in place. ``seen`` keeps what a reader
-    would find outside ``.tmp`` at each step of a write.
+    with the server's ``[3011]`` text; ``cat_file`` requires ``start`` and ``end``, and
+    ``cat_ranges`` integer bounds; ``pipe_file`` is not implemented; a file opened for writing
+    fills in place. ``seen`` keeps what a reader would find outside ``.tmp`` at each step of a
+    write.
     """
 
     protocol = "xrdstore"
+    # a walk over ls, not the memory filesystem's scan of its store
+    find = AbstractFileSystem.find
     fail_writes = False
     seen: ClassVar[list[dict[str, bytes]]] = []
 
@@ -83,6 +89,14 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
 
     def pipe_file(self, path: str, value: bytes, **kwargs: Any) -> None:
         raise NotImplementedError
+
+    def cat_ranges(
+        self, paths: list[str], starts: list[Any], ends: list[Any], **kwargs: Any
+    ) -> list[bytes]:
+        # the vector read sizes each range by arithmetic on its bounds
+        for start, end in zip(starts, ends, strict=True):
+            range(start + 1, end)
+        return list(super().cat_ranges(paths, starts, ends, **kwargs))
 
     def cat_file(self, path: str, start: int | None, end: int | None, **kwargs: Any) -> bytes:
         try:
@@ -190,3 +204,48 @@ def test_a_failed_write_leaves_no_final_name_and_a_later_put_succeeds(root: str)
     digest = store.put(_DATA)
     assert store.get(digest) == _DATA
     assert store.dead_letters() == []
+
+
+def process(p: Partition, _r: Any) -> int:
+    if p.uri == "mem://bad":
+        raise RuntimeError("poisoned partition")
+    return p.entry_stop - p.entry_start
+
+
+def combine(a: int, b: int) -> int:
+    return a + b
+
+
+def empty() -> int:
+    return 0
+
+
+def _plan(*uris: str) -> DurablePlan:
+    def op(fn: Any) -> OpSpec:
+        return OpSpec("ref", f"t:{fn.__name__}", live=fn)
+
+    return DurablePlan(
+        ir=b"xrootd-store",
+        process=op(process),
+        combine=op(combine),
+        empty=op(empty),
+        partitions=tuple(Partition(u, "t", 0, i + 1) for i, u in enumerate(uris)),
+    )
+
+
+def test_a_resumed_run_reuses_every_task_and_reads_its_dead_letters(root: str) -> None:
+    plan = _plan("mem://a", "mem://b", "mem://c")
+    store = FsspecStore(f"xrdstore://{root}/run")
+    first, again = run_resumable(plan, store), run_resumable(plan, store)
+    assert (first.value, first.report.executed, first.report.skipped) == (6, 3, 0)
+    assert (again.value, again.report.executed, again.report.skipped) == (6, 0, 3)
+    assert len(store.completed()) == 3
+    wrapped = f"xrdstore://{root}/wrapped"
+    assert SequentialRunner().run(resumable(plan, wrapped)).value == 6
+    runtime = resumable(plan, wrapped)
+    assert SequentialRunner().run(runtime).value == 6
+    assert isinstance(runtime.process, _Resumable) and runtime.process.reused == 3
+    dead = FsspecStore(f"xrdstore://{root}/dead")
+    run_resumable(_plan("mem://a", "mem://bad"), dead, error_budget=1)
+    letters = [(d["uri"], d["error_type"]) for d in dead.dead_letters()]
+    assert letters == [("mem://bad", "RuntimeError")]
