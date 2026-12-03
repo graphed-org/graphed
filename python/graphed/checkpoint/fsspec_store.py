@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from ..write import url_fs
+from ..write import info_or_none, url_fs
 from .store import (
     ENVIRONMENT_JOURNAL,
     Completed,
@@ -85,20 +85,21 @@ class FsspecStore:
         return digest
 
     def _size(self, path: str) -> int | None:
-        try:
-            size: int = self.fs.info(path)["size"]
-        except FileNotFoundError:
-            return None
-        return size
+        info = info_or_none(self.fs, path)
+        return None if info is None else int(info["size"])
 
     def get(self, digest: str) -> bytes | None:
         """Return the blob named ``digest``.
 
         ``None`` when it is absent or its bytes do not hash to it.
         """
+        path = f"{self.objects}/{digest}"
         try:
-            data: bytes = self.fs.cat_file(f"{self.objects}/{digest}")
-        except FileNotFoundError:
+            # start and end spelled out: fsspec-xrootd 0.5.5's cat_file requires them
+            data: bytes = self.fs.cat_file(path, start=None, end=None)
+        except OSError:
+            if info_or_none(self.fs, path) is not None:
+                raise
             return None
         if Store.content_hash(data) == digest:
             return data
