@@ -1,0 +1,5 @@
+.. under: 0.0.12 (unreleased)
+
+* A checkpoint store on xrootd can now write and read blobs: a blob counts as missing only once a
+  listing confirms it, since fsspec-xrootd reports a missing path as a plain ``OSError``, and
+  reads pass the ``start``/``end`` that fsspec-xrootd's ``cat_file`` requires (#350).
