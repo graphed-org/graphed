@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import pickle
+import sys
+import types
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +16,10 @@ import awkward as ak
 import numpy as np
 import pytest
 
+import graphed
 from graphed import Session
 from graphed.awkward import AwkwardBackend, from_awkward, project_buffers_many, projection
+from graphed.errors import StageError
 from graphed.projection import BufferNeed
 
 EVENTS = ak.Array({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
@@ -37,9 +44,34 @@ def replays(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 
 @pytest.fixture
+def module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]:
+    """Write a module file and import it, or reload it when imported already."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    names: list[str] = []
+
+    def write(name: str, text: str) -> Any:
+        (tmp_path / f"{name}.py").write_text(text)
+        importlib.invalidate_caches()
+        names.append(name)
+        if name in sys.modules:
+            return importlib.reload(sys.modules[name])
+        return importlib.import_module(name)
+
+    yield write
+    for name in names:
+        sys.modules.pop(name, None)
+
+
+@pytest.fixture
 def kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GRAPHED_PROJECTION_CACHE", str(tmp_path / "kept"))
     return tmp_path / "kept"
+
+
+@pytest.fixture(autouse=True)
+def program_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    # an xdist worker's __main__ has no file, and a program without one keeps nothing
+    monkeypatch.setattr(sys.modules["__main__"], "__file__", __file__, raising=False)
 
 
 def test_a_rebuilt_analysis_reads_its_kept_projection(kept: Path, replays: list[int]) -> None:
@@ -229,3 +261,107 @@ def test_an_entry_appears_only_whole(
     project_buffers_many(_outputs())
     assert present == [[]]
     assert len(list(kept.glob("*.json"))) == 1
+
+
+def _mapped(fn: Any) -> list[Any]:
+    events = from_awkward("events", EVENTS, session=Session(AwkwardBackend()))
+    return [events.map(fn)]
+
+
+def test_an_edited_function_that_reads_another_field_replays(
+    kept: Path, replays: list[int], module: Callable[..., Any]
+) -> None:
+    for body in ("e.x", "e.x", "e.x + 0 * e.y"):
+        mod = module("kept_fn", f"def fn(e):\n    return {body}\n")
+        project_buffers_many(_mapped(mod.fn), on_fail="pass")
+    assert replays == [1, 1]
+
+
+def test_an_edited_helper_two_imports_away_replays(
+    kept: Path, replays: list[int], module: Callable[..., Any]
+) -> None:
+    module("kept_helper", "def pick(e):\n    return e.x\n")
+    caller = module(
+        "kept_caller", "from kept_helper import pick\n\ndef fn(e):\n    return pick(e)\n"
+    )
+    project_buffers_many(_mapped(caller.fn), on_fail="pass")
+    project_buffers_many(_mapped(caller.fn), on_fail="pass")
+    module("kept_helper", "def pick(e):\n    return e.x + 0 * e.y\n")
+    project_buffers_many(_mapped(caller.fn), on_fail="pass")
+    assert replays == [1, 1]
+
+
+_BEHAVIOR = "import awkward as ak\n\nclass Rec(ak.Array):\n    @property\n    def pt(self):\n{}"
+
+
+def _pt(mod: Any) -> list[Any]:
+    behavior: dict[Any, Any] = {("*", "Rec"): mod.Rec}
+    session = Session(AwkwardBackend(behavior=behavior))
+    return [from_awkward("events", ak.with_name(EVENTS, "Rec"), session=session).pt]
+
+
+def test_an_edited_behavior_method_replays_and_reads_its_new_field(
+    kept: Path, replays: list[int], module: Callable[..., Any]
+) -> None:
+    answers = []
+    for body in ('self["x"]', 'self["x"]', 'self["x"] + 0 * self["y"]'):
+        mod = module("kept_behavior", _BEHAVIOR.format(f"        return {body}\n"))
+        answers.append(project_buffers_many(_pt(mod)).read_buffers)
+    assert replays == [1, 1]
+    assert answers[2] == {"events": {"x": BufferNeed.DATA, "y": BufferNeed.DATA}}
+
+
+def test_a_function_without_a_file_is_never_kept(kept: Path, replays: list[int]) -> None:
+    namespace: dict[str, Any] = {}
+    exec("def fn(e):\n    return e.x\n", namespace)
+    for _ in range(2):
+        project_buffers_many(_mapped(namespace["fn"]), on_fail="pass")
+    assert replays == [1, 1]
+    assert not kept.exists()
+
+
+def test_a_program_without_a_file_keeps_nothing(
+    kept: Path, replays: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    project_buffers_many(_outputs())
+    project_buffers_many(_outputs())
+    assert replays == [1, 1]
+    assert not kept.exists()
+
+
+def test_an_entry_is_read_as_data_never_unpickled(
+    kept: Path, replays: list[int], tmp_path: Path
+) -> None:
+    project_buffers_many(_outputs())
+    (stored,) = kept.glob("*.json")
+    ran = tmp_path / "ran"
+    stored.write_bytes(pickle.dumps(_Planted(str(ran))))
+    assert project_buffers_many(_outputs()).read_buffers == {"events": {"x": BufferNeed.DATA}}
+    assert replays == [1, 1]
+    assert not ran.exists()
+
+
+class _Planted:
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (os.mkdir, (self.path,))
+
+
+def test_a_stale_entry_fails_loudly_and_names_the_cache(kept: Path, tmp_path: Path) -> None:
+    uproot = pytest.importorskip("uproot")
+    path = tmp_path / "ev.root"
+    with uproot.recreate(path) as out:
+        out["Events"] = {"x": np.arange(3.0), "y": np.arange(3.0)}
+
+    def run() -> Any:
+        events = uproot.graphed({str(path): "Events"})
+        return graphed.materialize(events.x + events.y)
+
+    assert run().tolist() == [0.0, 2.0, 4.0]
+    (stored,) = kept.glob("*.json")
+    stored.write_text(json.dumps({"Events": {"x": "data"}}))
+    with pytest.raises(StageError, match="GRAPHED_PROJECTION_CACHE"):
+        run()

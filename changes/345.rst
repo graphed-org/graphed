@@ -2,6 +2,8 @@
 
 * A second run of the same analysis skips the projection replay when ``GRAPHED_PROJECTION_CACHE``
   names a directory: ``graphed.awkward.project_buffers_many`` keeps its answer there under a key of
-  the outputs' recorded graph, the forms of their sources and Externals, the behaviors and the
-  installed distributions, and any change to those replays. An unreadable or corrupt entry replays;
-  entries are written whole (#345).
+  the outputs' recorded graph, the forms of their sources and Externals, the behaviors, the
+  installed distributions and the contents of every loaded source file no distribution's
+  ``RECORD`` lists, so any change to those replays. A REPL or notebook keeps nothing; an unreadable
+  or corrupt entry replays; entries are plain JSON written whole. A ``StageError`` raised on a
+  column the read left out names ``GRAPHED_PROJECTION_CACHE`` (#345).

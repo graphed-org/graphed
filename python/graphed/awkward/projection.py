@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
+import importlib.metadata
 import json
 import os
+import sys
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -41,6 +44,7 @@ from graphed.projection import (
     Projection,
     handle_opaque,
 )
+from graphed.session import CheckedExternal
 from graphed.systematics.by_label import _reach
 from graphed.systematics.varied import expanding
 
@@ -496,13 +500,14 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
 
     With ``GRAPHED_PROJECTION_CACHE`` naming a directory, the answer is kept there under a key of
     everything it is computed from (each output's recorded graph, its sources' forms, the
-    behaviors, ``on_fail`` and the installed distributions), and a later run with the same key
-    reads it back instead of replaying. A key that misses a change (an editable install's edited
-    behavior code) reads a superset of the columns, or a column too few, which the read then
-    raises on.
+    behaviors, ``on_fail``, the installed distributions, and the files of every loaded module no
+    installed distribution's RECORD lists), and a later run with the same key reads it back
+    instead of replaying. Nothing is kept when the program has no file (a REPL or notebook) or an
+    External's function has none.
     """
     kept = os.environ.get(_KEPT_ENV)
-    path = Path(kept, f"{_content_key(arrays, on_fail)}.json") if kept and arrays else None
+    graph = _content_key(arrays, on_fail) if kept and arrays else None
+    path = _kept_path(kept, graph) if kept and graph else None
     if path is not None:
         try:
             stored = json.loads(path.read_text())
@@ -525,6 +530,41 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
 _KEPT_ENV = "GRAPHED_PROJECTION_CACHE"
 # read once per process, so a distribution installed after the first projection is not seen
 _installed = functools.cache(_environment)
+
+
+def _kept_path(kept: str, graph: str) -> Path | None:
+    """Return the file keeping ``graph``'s answer under the code loaded now, if it can be kept."""
+    code = _code_digest()
+    return None if code is None else Path(kept, f"{_sha256_hex(graph.encode(), code)}.json")
+
+
+@functools.cache
+def _owned() -> frozenset[str]:
+    """Every file an installed distribution's RECORD lists; their versions key them instead."""
+    owned = set()
+    for dist in importlib.metadata.distributions():
+        base = str(dist.locate_file(""))
+        for line in (dist.read_text("RECORD") or "").splitlines():
+            owned.add(os.path.normpath(os.path.join(base, line.partition(",")[0])))
+    return frozenset(owned)
+
+
+def _code_digest() -> bytes | None:
+    """Digest the loaded module files no RECORD lists, ``None`` when the program has no file."""
+    if not isinstance(getattr(sys.modules.get("__main__"), "__file__", None), str):
+        return None
+    files = {
+        os.path.normpath(os.path.abspath(file))
+        for module in list(sys.modules.values())
+        if isinstance(file := getattr(module, "__file__", None), str)
+    }
+    parts = []
+    for file in sorted(files - _owned()):
+        try:
+            parts += [file.encode(), hashlib.sha256(Path(file).read_bytes()).digest()]
+        except OSError:
+            return None
+    return _sha256_hex(*parts).encode()
 
 
 def _keep(path: Path, doc: object) -> None:
@@ -557,12 +597,12 @@ def _named(value: object) -> str:
     return f"{getattr(value, '__module__', '')}.{kind}"
 
 
-def _content_key(arrays: Sequence[Array], on_fail: str) -> str:
-    """Return a digest of what ``arrays``' buffer projection is computed from.
+def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
+    """Return a digest of the recorded analysis ``arrays``' buffer projection is computed from.
 
     The outputs' cone IR is independent of node ids but carries no forms, so the forms of every
     source of the Session (each has an entry in the answer) and of each External the cone reaches
-    are digested beside it.
+    are digested beside it. ``None`` when an External's function has no file to key its code by.
     """
     session = arrays[0].session
 
@@ -581,6 +621,13 @@ def _content_key(arrays: Sequence[Array], on_fail: str) -> str:
             for nid in session._externals
             if nid < len(landings) and (landed := landings[nid]) is not None
         )
+    for _, nid in externals:
+        fn = session._externals[nid][0]
+        while isinstance(fn, CheckedExternal):
+            fn = fn.fn
+        code = getattr(fn, "__code__", None)
+        if code is not None and not os.path.isfile(code.co_filename):
+            return None
     sources = sorted(
         _sha256_hex(session.source_name(nid).encode(), form_text(nid))
         for nid in session.source_ids()

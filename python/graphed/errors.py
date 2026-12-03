@@ -132,6 +132,12 @@ def raising_frame(exc: BaseException) -> SourceFrame | None:
 _NO_SOURCE_LINE = SourceFrame("<no source line: the failure was outside any recorded op>", 0)
 
 
+_UNREAD_HINT = (
+    " (the read left out a column this op needs: with GRAPHED_PROJECTION_CACHE set, an entry"
+    " there may be stale; clear that directory)"
+)
+
+
 class StageError(Exception):
     """A stage/op failure mapped back to the user's analysis. Picklable and re-raisable intact."""
 
@@ -177,10 +183,12 @@ class StageError(Exception):
         """Return the one-line message naming the op, the user's line and the cause."""
         loc = self.user_frame
         variation = f", variation={self.variation}" if self.variation else ""
+        # awkward's text for a buffer the read left out
+        unread = "only as a placeholder" in self.cause_message
         return (
             f"StageError in op {self.op!r} at {loc} (partition {self.partition}{variation}, "
             f"opt_level={self.opt_level}): {self.cause_type}: {self.cause_message}"
-        )
+        ) + (_UNREAD_HINT if unread else "")
 
     def view(self) -> str:
         """Return the user's lines, failing one marked, then the cause, op, chunk and inputs."""
