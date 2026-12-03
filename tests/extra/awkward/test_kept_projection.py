@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,9 @@ import awkward as ak
 import numpy as np
 import pytest
 
-from graphed import BufferNeed, Session
+from graphed import Session
 from graphed.awkward import AwkwardBackend, from_awkward, project_buffers_many, projection
+from graphed.projection import BufferNeed
 
 EVENTS = ak.Array({"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0]})
 
@@ -27,7 +29,7 @@ def replays(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     real = projection._replay
 
     def counting(arrays: Any, on_fail: str) -> Any:
-        calls.append(len(arrays))
+        calls.append(1)
         return real(arrays, on_fail)
 
     monkeypatch.setattr(projection, "_replay", counting)
@@ -77,13 +79,12 @@ def test_without_the_variable_nothing_is_kept(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_params_without_json_text_keep_nothing(kept: Path, replays: list[int]) -> None:
+def test_params_without_json_text_are_kept(kept: Path, replays: list[int]) -> None:
     events = from_awkward("events", EVENTS, session=Session(AwkwardBackend()))
     scaled = events.session.record_op("mul", [events.x], {"scalar": np.float32(2)})
     project_buffers_many([scaled])
     project_buffers_many([scaled])
-    assert replays == [1, 1]
-    assert not kept.exists()
+    assert replays == [1]
 
 
 def test_an_unreadable_or_unwritable_store_only_loses_the_reuse(
@@ -156,6 +157,8 @@ def test_a_conservative_answer_is_kept_unless_it_warns(kept: Path, replays: list
     silent = project_buffers_many(out, on_fail="pass")
     assert project_buffers_many(out, on_fail="pass").read_buffers == silent.read_buffers
     assert replays == [1, 1, 1]
+    with pytest.warns(UserWarning, match="conservatively"):
+        project_buffers_many(out, on_fail="warn")
 
 
 def test_an_edited_op_replays(kept: Path, replays: list[int]) -> None:
@@ -196,3 +199,33 @@ def test_a_failed_write_leaves_no_temporary_file(
 def test_a_function_in_a_behavior_key_is_named_not_addressed() -> None:
     text = projection._behavior_text({(ak.count, "Rec"): len})
     assert text == ["['awkward.operations.ak_count.count', 'Rec']=builtins.len"]
+
+
+def test_an_edited_function_of_the_same_name_replays(kept: Path, replays: list[int]) -> None:
+    def fn(e: Any) -> Any:
+        return e.x
+
+    def edited(e: Any) -> Any:
+        return e.x > 0
+
+    for _ in range(2):
+        events = from_awkward("events", EVENTS, session=Session(AwkwardBackend()))
+        project_buffers_many([events.map(fn)], on_fail="pass")
+        fn.__code__ = edited.__code__
+    assert replays == [1, 1]
+
+
+def test_an_entry_appears_only_whole(
+    kept: Path, replays: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    present: list[list[Path]] = []
+    real = json.dump
+
+    def dump(doc: Any, handle: Any) -> None:
+        present.append(list(kept.glob("*.json")))
+        real(doc, handle)
+
+    monkeypatch.setattr(json, "dump", dump)
+    project_buffers_many(_outputs())
+    assert present == [[]]
+    assert len(list(kept.glob("*.json"))) == 1

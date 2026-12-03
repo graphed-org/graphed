@@ -17,11 +17,11 @@ been reduced (it replays the ops, which a fused stage contains unchanged).
 
 from __future__ import annotations
 
+import contextlib
 import functools
-import hashlib
 import json
 import os
-import tempfile
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ import numpy as np
 
 from graphed import Array, Session
 from graphed.checkpoint.resume import _environment
+from graphed.core.plan import _sha256_hex
 from graphed.projection import (
     CONSERVATIVE,
     BufferNeed,
@@ -43,6 +44,7 @@ from graphed.projection import (
 from graphed.systematics.by_label import _reach
 from graphed.systematics.varied import expanding
 
+from ._form_order import ordered_form
 from .backend import AwkwardForm
 
 _STRUCTURAL = ("is_list", "is_regular", "is_option", "is_indexed")
@@ -500,8 +502,7 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     raises on.
     """
     kept = os.environ.get(_KEPT_ENV)
-    key = _content_key(arrays, on_fail) if kept and arrays else None
-    path = Path(kept, f"{key}.json") if kept and key else None
+    path = Path(kept, f"{_content_key(arrays, on_fail)}.json") if kept and arrays else None
     if path is not None:
         try:
             stored = json.loads(path.read_text())
@@ -528,17 +529,16 @@ _installed = functools.cache(_environment)
 
 def _keep(path: Path, doc: object) -> None:
     """Write ``doc`` to ``path`` whole or not at all; a failed write only loses the reuse."""
+    # builtin open keeps the default file mode, where mkstemp would hide the entry from other users
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    except OSError:
-        return
-    try:
-        with os.fdopen(fd, "w") as handle:
+        with open(tmp, "x") as handle:
             json.dump(doc, handle)  # unsorted: a read-back keeps the replay's order
         os.replace(tmp, path)
     except OSError:
-        Path(tmp).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def _behavior_text(behavior: Mapping[Any, Any] | None) -> list[str]:
@@ -557,62 +557,48 @@ def _named(value: object) -> str:
     return f"{getattr(value, '__module__', '')}.{kind}"
 
 
-def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
-    """Return a digest of what ``arrays``' buffer projection is computed from, or ``None``.
+def _content_key(arrays: Sequence[Array], on_fail: str) -> str:
+    """Return a digest of what ``arrays``' buffer projection is computed from.
 
-    Each node digests its op, params and inputs' digests, a source or External its form, so the
-    key depends on the recorded graph's content, never on node ids; every source of the Session
-    is keyed, since each has an entry in the answer. ``None`` when a param has no JSON text.
+    The outputs' cone IR is independent of node ids but carries no forms, so the forms of every
+    source of the Session (each has an entry in the answer) and of each External the cone reaches
+    are digested beside it.
     """
     session = arrays[0].session
 
-    def digest(*parts: object) -> str:
-        return hashlib.sha256("\x00".join(map(str, parts)).encode()).hexdigest()
-
-    def form_text(nid: int) -> str:
+    def form_text(nid: int) -> bytes:
         # the replay stands in another backend's form (a histogram's) by the External's input
         form = session.form_of(nid)
         tt = getattr(form, "tt", None)
-        return tt.layout.form.to_json() if isinstance(tt, ak.Array) else type(form).__name__
+        text = ordered_form(tt.layout.form).to_json() if isinstance(tt, ak.Array) else ""
+        return f"{type(form).__name__}:{text}".encode()
 
-    def source(nid: int) -> object:
-        return digest("source", session.source_name(nid), form_text(nid))
-
-    def op(nid: int, name: str, ins: list[object], params: Mapping[str, object]) -> object:
-        try:
-            text = json.dumps(dict(params), sort_keys=True)
-        except (TypeError, ValueError):
-            raise _UnkeyableError from None
-        return digest("op", name, text, *ins)
-
-    def external(nid: int, _fn: object, ins: list[object]) -> object:
-        return digest("external", form_text(nid), *ins)
-
-    memo: dict[int, object] = {}
-    try:
-        outputs = [
-            session.walk(a, source=source, op=op, external=external, memo=memo) for a in arrays
-        ]
-    except _UnkeyableError:
-        return None
-    sources = sorted(str(source(nid)) for nid in session.source_ids())
+    with session._lock:
+        cone = session._store.cone(outputs=[a.node_id for a in arrays])
+        ir, landings = bytes(cone.serialize()), cone.node_map()
+        externals = sorted(
+            (landed[0], nid)
+            for nid in session._externals
+            if nid < len(landings) and (landed := landings[nid]) is not None
+        )
+    sources = sorted(
+        _sha256_hex(session.source_name(nid).encode(), form_text(nid))
+        for nid in session.source_ids()
+    )
     behaviors = (
         _behavior_text(ak.behavior),
         _behavior_text(getattr(session.backend, "_behavior", None)),
     )
-    return digest(
-        "graphed-projection-v1",
-        on_fail,
-        *behaviors,
+    return _sha256_hex(
+        b"graphed-projection-v1",
+        on_fail.encode(),
+        json.dumps(behaviors).encode(),
         _installed(),
-        len(sources),
-        *sources,
-        *outputs,
+        len(sources).to_bytes(8, "big"),
+        *(s.encode() for s in sources),
+        ir,
+        *(form_text(nid) for _, nid in externals),
     )
-
-
-class _UnkeyableError(Exception):
-    """A node whose params have no JSON text: its projection is not kept."""
 
 
 def _buffers(
