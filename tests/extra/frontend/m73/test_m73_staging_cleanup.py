@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import logging
 import uuid
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -17,6 +19,7 @@ import graphed.write as gw
 from graphed import Session
 from graphed.core import Partition
 from graphed.core.execution import SequentialRunner
+from graphed.errors import StageError
 from graphed.numpy import NumpyBackend, NumpyForm
 
 fsspec = pytest.importorskip("fsspec")
@@ -25,9 +28,11 @@ from fsspec.spec import AbstractFileSystem  # noqa: E402
 
 
 class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
-    """The memory filesystem with fsspec-xrootd 0.5.5's removal.
+    """The memory filesystem with fsspec-xrootd 0.5.5's removal, listing cache and missing paths.
 
-    ``rm`` removes each expanded path as a file, and removing a directory as a file fails.
+    ``rm`` removes each expanded path as a file, and removing a directory as a file fails;
+    ``info`` answers from a cached listing of the parent when there is one; a missing path raises
+    a plain ``OSError``; only ``mv`` and ``invalidate_cache`` drop a cached listing.
     """
 
     protocol = "xrdmem"
@@ -44,6 +49,35 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
             )
         super().rm_file(path)
 
+    def ls(self, path: str, detail: bool = True, **kwargs: Any) -> list[Any]:
+        listing = super().ls(path, detail=True, **kwargs)
+        self.dircache[self._strip_protocol(path)] = listing
+        return listing if detail else [entry["name"] for entry in listing]
+
+    def info(self, path: str, **kwargs: Any) -> dict[str, Any]:
+        path = self._strip_protocol(path)
+        cached = self.dircache.get(path.rsplit("/", 1)[0])
+        if cached:
+            for entry in cached:
+                if entry["name"] == path:
+                    return dict(entry)
+            raise OSError("_ls_from_cache() failed to function")
+        try:
+            return dict(super().info(path, **kwargs))
+        except FileNotFoundError as exc:
+            raise OSError(f"File stat request failed: {path}") from exc
+
+    def invalidate_cache(self, path: str | None = None) -> None:
+        if path is None:
+            self.dircache.clear()
+        else:
+            self.dircache.pop(self._strip_protocol(path), None)
+
+    def mv(self, path1: str, path2: str, **kwargs: Any) -> None:
+        super().mv(path1, path2, **kwargs)
+        self.invalidate_cache(self._parent(path1))
+        self.invalidate_cache(self._parent(path2))
+
 
 class StuckDirectories(XrootdLike):
     """A filesystem where no directory can be removed."""
@@ -58,6 +92,23 @@ class StuckDirectories(XrootdLike):
 
     def rmdir(self, path: str) -> None:
         raise OSError(f"Directory not removed properly: {path}")
+
+
+class S3Like(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
+    """The memory filesystem with an object store's implicit directories.
+
+    As s3fs's ``rmdir`` of a key: a directory goes once empty, and removing it raises.
+    """
+
+    protocol = "s3mem"
+
+    @classmethod
+    def _strip_protocol(cls, path: str) -> str:
+        return str(MemoryFileSystem._strip_protocol("memory://" + path.removeprefix("s3mem://")))
+
+    def rmdir(self, path: str) -> None:
+        super().rmdir(path)
+        raise FileNotFoundError(path)
 
 
 class FileSource:
@@ -82,25 +133,38 @@ def top(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     registry = importlib.import_module("fsspec.registry")._registry
     monkeypatch.setitem(registry, "xrdmem", XrootdLike)
     monkeypatch.setitem(registry, "stuckmem", StuckDirectories)
+    monkeypatch.setitem(registry, "s3mem", S3Like)
     name = f"/staging-{uuid.uuid4().hex}"
     yield name
-    MemoryFileSystem().rm(name, recursive=True)
+    with contextlib.suppress(FileNotFoundError):
+        MemoryFileSystem().rm(name, recursive=True)
 
 
-def _plan(destination: str, reduce: Any = None) -> Any:
+def nothing_codec(value: object, path: str, kv: Mapping[str, str] | None) -> None:
+    """Write no part, as a codec that only reports."""
+
+
+def _plan(
+    destination: str, reduce: Any = None, codec: Any = json_codec, divide: bool = False
+) -> Any:
     x = Session(NumpyBackend()).source(
         "x", form=NumpyForm(np.dtype("float64"), shape=(None,)), data=FileSource()
     )
     # a subdirectory in the part's name leaves a directory inside the staging one
     write = gw.PartWrite(
-        array=x, destination=destination, name=lambda p: f"sub/{p.uri}.json", codec=json_codec
+        array=x / 0.0 if divide else x,
+        destination=destination,
+        name=lambda p: f"sub/{p.uri}.json",
+        codec=codec,
     )
-    return graphed.aggregate_plan(
+    plan = graphed.aggregate_plan(
         reduce=reduce or (lambda vs: [v for v in vs if isinstance(v, str)]),
         combine=lambda a, b: a + b,
         empty=list,
         writes=[write],
     )
+    # an evaluation that fails before any part is written
+    return graphed.raise_on_floating_point(plan) if divide else plan
 
 
 def _left(top: str) -> list[str]:
@@ -115,14 +179,17 @@ def test_a_committed_part_leaves_no_staging_directory(top: str) -> None:
     assert json.loads(MemoryFileSystem().cat_file(f"{top}/sub/fa.json")) == [0.0, 1.0, 2.0]
 
 
-def test_a_failed_attempt_leaves_no_staging_directory_and_earlier_parts_intact(top: str) -> None:
-    SequentialRunner().run(_plan(f"xrdmem://{top}"))
+@pytest.mark.parametrize("scheme", ["xrdmem", "s3mem"])
+def test_a_failed_attempt_leaves_no_staging_directory_and_earlier_parts_intact(
+    scheme: str, top: str
+) -> None:
+    SequentialRunner().run(_plan(f"{scheme}://{top}"))
 
     def refuse(values: list[object]) -> list[str]:
         raise RuntimeError("reduce failed")
 
     with pytest.raises(Exception, match="reduce failed"):
-        SequentialRunner().run(_plan(f"xrdmem://{top}", refuse))
+        SequentialRunner().run(_plan(f"{scheme}://{top}", refuse))
     assert _left(top) == [top, f"{top}/sub", f"{top}/sub/fa.json"]
     assert json.loads(MemoryFileSystem().cat_file(f"{top}/sub/fa.json")) == [0.0, 1.0, 2.0]
 
@@ -134,6 +201,37 @@ def test_a_failed_cleanup_is_logged_and_the_task_still_succeeds(
         value = SequentialRunner().run(_plan(f"stuckmem://{top}")).value
     assert value == [f"stuckmem://{top}/sub/fa.json"]
     assert json.loads(MemoryFileSystem().cat_file(f"{top}/sub/fa.json")) == [0.0, 1.0, 2.0]
-    (record,) = caplog.records
+    (record,) = [r for r in caplog.records if r.name == "graphed.write"]
     assert ".graphed-staging-" in record.getMessage()
     assert "Directory not removed properly" in record.getMessage()
+
+
+def test_a_listing_cached_before_the_attempt_does_not_hide_its_staging_directory(top: str) -> None:
+    SequentialRunner().run(_plan(f"xrdmem://{top}"))
+    XrootdLike().ls(top)
+    SequentialRunner().run(_plan(f"xrdmem://{top}"))
+    assert _left(top) == [top, f"{top}/sub", f"{top}/sub/fa.json"]
+
+
+def test_a_codec_that_writes_nothing_leaves_nothing(
+    top: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="graphed.write"):
+        SequentialRunner().run(_plan(f"xrdmem://{top}", codec=nothing_codec))
+    assert _left(top) == [top]
+    assert not [r for r in caplog.records if r.name == "graphed.write"]
+
+
+@pytest.mark.parametrize("local", [True, False], ids=["local", "url"])
+def test_a_task_failing_before_any_write_logs_nothing(
+    local: bool, top: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    destination = str(tmp_path / "out") if local else f"xrdmem://{top}"
+    with (
+        caplog.at_level(logging.WARNING, logger="graphed.write"),
+        pytest.raises(StageError, match="FloatingPointError"),
+    ):
+        SequentialRunner().run(_plan(destination, divide=True))
+    assert not (tmp_path / "out").exists()
+    assert _left(top) == []
+    assert not [r for r in caplog.records if r.name == "graphed.write"]

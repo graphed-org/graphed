@@ -1,6 +1,7 @@
 .. under: 0.0.12 (unreleased)
 
-* Writing parts to xrootd no longer leaves an empty ``.graphed-staging-*`` directory per part: a
-  task removes its staging directory entry by entry instead of through the filesystem's recursive
-  ``rm``, which fsspec-xrootd cannot apply to a directory, and logs a cleanup failure on the
-  ``graphed.write`` logger instead of hiding it (#348).
+* Writing parts to xrootd no longer leaves an empty ``.graphed-staging-*`` directory per part, and
+  a codec that writes nothing no longer fails its task there: a task removes its staging directory
+  entry by entry instead of through the filesystem's recursive ``rm``, which fsspec-xrootd cannot
+  apply to a directory, and logs a cleanup failure on the ``graphed.write`` logger instead of
+  hiding it (#348).

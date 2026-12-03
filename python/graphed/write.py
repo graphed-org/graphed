@@ -12,6 +12,7 @@ codec and naming suffix.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -241,10 +242,9 @@ def staged_file(staged: str, path: str, **storage_options: Any) -> bool:
     if fs is None:
         found, isdir = os.path.lexists(where), os.path.isdir(where)
     else:
-        try:
-            found, isdir = True, fs.info(where)["type"] == "directory"
-        except FileNotFoundError:
-            found = isdir = False
+        # exists, not info: fsspec-xrootd's info raises a plain OSError for a missing path
+        found = fs.exists(where)
+        isdir = found and fs.isdir(where)
     if isdir:
         raise IsADirectoryError(f"part {path!r} was written as a directory, not one file")
     return found
@@ -270,14 +270,18 @@ def remove_staging(directory: str, **storage_options: Any) -> None:
         if fs is None:
             shutil.rmtree(where)
             return
-        # each entry by itself, deepest first: some backends' rm(recursive=True) cannot remove a
-        # directory (fsspec-xrootd treats it as a file)
+        # a listing of the parent cached before the attempt would hide it (fsspec-xrootd)
+        fs.invalidate_cache(where.rsplit("/", 1)[0])
         found = fs.find(where, withdirs=True, detail=True)
+        # entry by entry, deepest first: fsspec-xrootd's rm(recursive=True) removes a directory as
+        # a file
         for path in sorted(found, key=lambda path: path.count("/"), reverse=True):
-            if found[path]["type"] == "directory":
-                fs.rmdir(path)
-            else:
+            if found[path]["type"] != "directory":
                 fs.rm_file(path)
+            else:
+                # an object store's directory is implicit, gone once empty
+                with contextlib.suppress(FileNotFoundError):
+                    fs.rmdir(path)
     except FileNotFoundError:
         pass
     except OSError as exc:
