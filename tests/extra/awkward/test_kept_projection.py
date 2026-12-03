@@ -376,3 +376,25 @@ def test_a_module_whose_file_names_no_file_still_keeps(
     project_buffers_many(_outputs())
     project_buffers_many(_outputs())
     assert replays == [1]
+
+
+def test_an_unreadable_module_file_keeps_nothing(
+    kept: Path, replays: list[int], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "kept_unreadable.py"
+    source.write_text("")
+    unreadable = types.ModuleType("kept_unreadable")
+    unreadable.__file__ = str(source)
+    monkeypatch.setitem(sys.modules, "kept_unreadable", unreadable)
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self == source:
+            raise PermissionError(self)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    project_buffers_many(_outputs())
+    project_buffers_many(_outputs())
+    assert replays == [1, 1]
+    assert not kept.exists()
