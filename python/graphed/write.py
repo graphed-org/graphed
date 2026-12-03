@@ -206,6 +206,25 @@ def url_fs(url: str, **storage_options: Any) -> tuple[Any, str]:
     return fs, stripped
 
 
+def info_or_none(fs: Any, path: str) -> dict[str, Any] | None:
+    """``fs.info(path)``, or ``None`` only once ``path`` is confirmed absent; other errors raise.
+
+    fsspec-xrootd raises a plain ``OSError`` for a missing path, so such an error is settled by
+    listing the parent: absent only when that listing succeeds without ``path``.
+    """
+    try:
+        info: dict[str, Any] = fs.info(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        parent, _, name = path.rstrip("/").rpartition("/")
+        listing = fs.ls(parent, detail=True)
+        if any(entry["name"].rstrip("/").rpartition("/")[2] == name for entry in listing):
+            raise
+        return None
+    return info
+
+
 def part_fs(path: str, **storage_options: Any) -> tuple[Any, str]:
     """``(filesystem, path on it)`` for a part.
 
@@ -244,11 +263,8 @@ def staged_file(staged: str, path: str, **storage_options: Any) -> bool:
     if fs is None:
         found, isdir = os.path.lexists(where), os.path.isdir(where)
     else:
-        try:
-            found, isdir = True, fs.info(where)["type"] == "directory"
-        # not FileNotFoundError: fsspec-xrootd's info raises a plain OSError for a missing path
-        except OSError:
-            found = isdir = False
+        info = info_or_none(fs, where)
+        found, isdir = info is not None, info is not None and info["type"] == "directory"
     if isdir:
         raise IsADirectoryError(f"part {path!r} was written as a directory, not one file")
     return found

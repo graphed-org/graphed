@@ -6,7 +6,7 @@ import contextlib
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,28 @@ class S3Like(_Memory):
         raise FileNotFoundError(path)
 
 
+class FlakyStat(XrootdLike):
+    """A filesystem whose server fails to stat one written part."""
+
+    protocol = "flakymem"
+
+    def info(self, path: str, **kwargs: Any) -> dict[str, Any]:
+        if ".graphed-staging-" in path and path.endswith("/b.json"):
+            raise OSError("File stat request failed: [3012] server timeout")
+        return super().info(path, **kwargs)
+
+
+class UnlistableStaging(XrootdLike):
+    """A filesystem that cannot list a staging directory."""
+
+    protocol = "unlistmem"
+
+    def ls(self, path: str, detail: bool = True, **kwargs: Any) -> list[Any]:
+        if ".graphed-staging-" in path:
+            raise OSError("Server failed to provide directory info")
+        return super().ls(path, detail=detail, **kwargs)
+
+
 class FileSource:
     def __call__(self) -> np.ndarray:
         raise AssertionError("the whole-dataset loader must never run inside a plan")
@@ -128,6 +150,8 @@ def top(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setitem(registry, "xrdmem", XrootdLike)
     monkeypatch.setitem(registry, "stuckmem", StuckDirectories)
     monkeypatch.setitem(registry, "s3mem", S3Like)
+    monkeypatch.setitem(registry, "flakymem", FlakyStat)
+    monkeypatch.setitem(registry, "unlistmem", UnlistableStaging)
     name = f"/staging-{uuid.uuid4().hex}"
     yield name
     with contextlib.suppress(FileNotFoundError):
@@ -138,24 +162,35 @@ def nothing_codec(value: object, path: str, kv: Mapping[str, str] | None) -> Non
     """Write no part, as a codec that only reports."""
 
 
+def _named(part: str) -> Callable[[Partition], str]:
+    return lambda partition: f"sub/{part}.json"
+
+
 def _plan(
-    destination: str, reduce: Any = None, codec: Any = json_codec, divide: bool = False
+    destination: str,
+    reduce: Any = None,
+    codec: Any = json_codec,
+    divide: bool = False,
+    parts: tuple[str, ...] = ("fa",),
 ) -> Any:
     x = Session(NumpyBackend()).source(
         "x", form=NumpyForm(np.dtype("float64"), shape=(None,)), data=FileSource()
     )
     # a subdirectory in the part's name leaves a directory inside the staging one
-    write = gw.PartWrite(
-        array=x / 0.0 if divide else x,
-        destination=destination,
-        name=lambda p: f"sub/{p.uri}.json",
-        codec=codec,
-    )
+    writes = [
+        gw.PartWrite(
+            array=x / 0.0 if divide else x,
+            destination=destination,
+            name=_named(part),
+            codec=codec,
+        )
+        for part in parts
+    ]
     plan = graphed.aggregate_plan(
         reduce=reduce or (lambda vs: [v for v in vs if isinstance(v, str)]),
         combine=lambda a, b: a + b,
         empty=list,
-        writes=[write],
+        writes=writes,
     )
     # an evaluation that fails before any part is written
     return graphed.raise_on_floating_point(plan) if divide else plan
@@ -229,3 +264,16 @@ def test_a_task_failing_before_any_write_logs_nothing(
     assert not (tmp_path / "out").exists()
     assert _left(top) == []
     assert not [r for r in caplog.records if r.name == "graphed.write"]
+
+
+def test_a_written_part_that_cannot_be_stated_fails_its_task_and_commits_nothing(
+    top: str,
+) -> None:
+    with pytest.raises(OSError, match="server timeout"):
+        SequentialRunner().run(_plan(f"flakymem://{top}", parts=("a", "b")))
+    assert _left(top) == [top]
+
+
+def test_a_part_whose_absence_cannot_be_confirmed_fails_its_task(top: str) -> None:
+    with pytest.raises(OSError, match="directory info"):
+        SequentialRunner().run(_plan(f"unlistmem://{top}", codec=nothing_codec))
