@@ -1,4 +1,4 @@
-"""A checkpoint store on a filesystem with fsspec-xrootd 0.5.5's missing paths and ``cat_file``."""
+"""A checkpoint store on a filesystem with fsspec-xrootd 0.5.5's semantics."""
 
 from __future__ import annotations
 
@@ -11,10 +11,33 @@ import pytest
 from graphed.checkpoint import FsspecStore, Store
 
 fsspec = pytest.importorskip("fsspec")
-from fsspec.implementations.memory import MemoryFileSystem  # noqa: E402
+from fsspec.implementations.memory import MemoryFile, MemoryFileSystem  # noqa: E402
 from fsspec.registry import _registry  # noqa: E402
 
 _DATA = b"hello world" * 100
+
+
+class InPlaceWriter:
+    """A file opened for writing whose bytes are visible under its name as they are written."""
+
+    def __init__(self, fs: XrootdLike, path: str) -> None:
+        self.fs, self.path, self.data = fs, path, b""
+
+    def write(self, data: bytes) -> int:
+        half = len(data) // 2
+        for part in (data[:half], data[half:]):
+            if self.fs.fail_writes and self.data:
+                raise OSError("File did not write properly: [3012] server timeout")
+            self.data += part
+            self.fs.store[self.path] = MemoryFile(self.fs, self.path, self.data)
+            self.fs.seen.append(self.fs.visible())
+        return len(data)
+
+    def __enter__(self) -> InPlaceWriter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
 
 
 class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
@@ -22,10 +45,25 @@ class XrootdLike(MemoryFileSystem):  # type: ignore[misc]  # fsspec is untyped
 
     ``info``, ``ls`` and ``cat_file`` of a missing path raise a plain ``OSError`` (errno ``None``)
     with the server's ``[3011]`` text; ``cat_file`` requires ``start`` and ``end``; ``pipe_file``
-    is not implemented.
+    is not implemented; a file opened for writing fills in place. ``seen`` keeps what a reader
+    would find outside ``.tmp`` at each step of a write.
     """
 
     protocol = "xrdstore"
+    fail_writes = False
+    seen: ClassVar[list[dict[str, bytes]]] = []
+
+    def visible(self) -> dict[str, bytes]:
+        return {
+            path: bytes(MemoryFileSystem.cat_file(self, path))
+            for path in list(self.store)
+            if "/.tmp/" not in path
+        }
+
+    def _open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
+        if "w" in mode:
+            return InPlaceWriter(self, self._strip_protocol(path))
+        return super()._open(path, mode=mode, **kwargs)
 
     @classmethod
     def _strip_protocol(cls, path: str) -> str:
@@ -70,6 +108,13 @@ class Unreachable(XrootdLike):
         return super().cat_file(path, start, end, **kwargs)
 
 
+class FailingWrite(XrootdLike):
+    """A server whose writes fail partway."""
+
+    protocol = "failstore"
+    fail_writes = True
+
+
 class FlakyRead(XrootdLike):
     """A server whose first read of each blob fails."""
 
@@ -88,6 +133,8 @@ def root(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.setitem(_registry, "xrdstore", XrootdLike)
     monkeypatch.setitem(_registry, "downstore", Unreachable)
     monkeypatch.setitem(_registry, "flakystore", FlakyRead)
+    monkeypatch.setitem(_registry, "failstore", FailingWrite)
+    monkeypatch.setattr(XrootdLike, "seen", [])
     name = f"/store-{uuid.uuid4().hex}"
     yield name
     MemoryFileSystem().rm(name, recursive=True)
@@ -115,3 +162,31 @@ def test_a_blob_the_server_cannot_stat_or_read_is_rewritten_by_put_and_raises_on
 def test_a_read_that_fails_once_on_a_present_blob_is_read_again(root: str) -> None:
     digest = FsspecStore(f"xrdstore://{root}").put(_DATA)
     assert FsspecStore(f"flakystore://{root}").get(digest) == _DATA
+
+
+def _whole(root: str) -> dict[str, bytes]:
+    fs = MemoryFileSystem()
+    return {p: bytes(fs.cat_file(p)) for p in fs.find(root) if "/.tmp/" not in p}
+
+
+def test_a_reader_never_sees_a_blob_or_record_half_written(root: str) -> None:
+    store = FsspecStore(f"xrdstore://{root}")
+    store.put(_DATA)
+    store.put(b"other")
+    store.record_dead({"task": "t"})
+    whole = _whole(root)
+    assert XrootdLike.seen
+    for visible in XrootdLike.seen:
+        assert {p: v for p, v in visible.items() if p.startswith(root)}.items() <= whole.items()
+
+
+def test_a_failed_write_leaves_no_final_name_and_a_later_put_succeeds(root: str) -> None:
+    with pytest.raises(OSError, match="server timeout"):
+        FsspecStore(f"failstore://{root}").put(_DATA)
+    with pytest.raises(OSError, match="server timeout"):
+        FsspecStore(f"failstore://{root}").record_dead({"task": "t"})
+    assert _whole(root) == {}
+    store = FsspecStore(f"xrdstore://{root}")
+    digest = store.put(_DATA)
+    assert store.get(digest) == _DATA
+    assert store.dead_letters() == []

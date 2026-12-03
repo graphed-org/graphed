@@ -70,6 +70,7 @@ class FsspecStore:
             self.fs.makedirs(prefix, exist_ok=True)
         self._lock = threading.Lock()
         self._bad: set[str] = set()
+        self._tmp: str | None = None
         # protocol is a str, tuple or list by filesystem; the record cache key must be hashable
         self._protocol = str(self.fs.protocol)
         self._new_writer()
@@ -97,10 +98,20 @@ class FsspecStore:
     def _write(self, path: str, data: bytes) -> None:
         try:
             self.fs.pipe_file(path, data)
+            return
         # fsspec-xrootd 0.5.5 does not implement pipe_file
         except NotImplementedError:
-            with self.fs.open(path, "wb") as handle:
-                handle.write(data)
+            pass
+        # an open file fills in place, so it is written beside the store and renamed into place:
+        # a reader of the final name sees nothing or all of it. A failed write may leave its
+        # uniquely named temporary in <root>/.tmp, which nothing reads.
+        if self._tmp is None:
+            self.fs.makedirs(f"{self.root}/.tmp", exist_ok=True)
+            self._tmp = f"{self.root}/.tmp"
+        tmp = f"{self._tmp}/{uuid.uuid4().hex}"
+        with self.fs.open(tmp, "wb") as handle:
+            handle.write(data)
+        self.fs.mv(tmp, path)
 
     def get(self, digest: str) -> bytes | None:
         """Return the blob named ``digest``.
