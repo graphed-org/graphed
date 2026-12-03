@@ -283,7 +283,7 @@ its bytes. A path is read once per (path, mtime, size) and records the same node
 as the gak ONNX and correction builders already do.
 
 ak.* on deferred arrays takes awkward's keywords at their defaults
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * Every ``gak`` function, and the ``ak.*`` call that dispatches to it, now takes each defaulted
   keyword of its ``ak`` function that it lacked, at ak's default: ``behavior=None``,
@@ -306,7 +306,7 @@ is a recorded param, so the two layouts are two nodes; the row-major default (no
 unchanged.
 
 An event context can be masked, and ``.mask[...]`` works on deferred arrays
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * ``ak.mask(events, condition)``, ``gak.mask(events, condition)`` and
   ``events.mask[condition]`` return a context with the same rows and registrations. Each of its
@@ -365,7 +365,7 @@ An ``output_type`` may name a regular size unknown at record time
   extra regular dimension; pass ``x.type.content`` instead (#270).
 
 A value cut by a context's mask is in that context's rows
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * ``events[cut]["name"] = f(x[cut])``, where ``x`` and the row mask ``cut`` are read through
   ``events``, assigns the value as it is instead of cutting it a second time: in either order of
