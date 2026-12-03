@@ -17,15 +17,21 @@ been reduced (it replays the ops, which a fused stage contains unchanged).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import awkward as ak
 import numpy as np
 
 from graphed import Array, Session
+from graphed.checkpoint.resume import _environment
 from graphed.projection import (
     CONSERVATIVE,
     BufferNeed,
@@ -484,8 +490,92 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
 
     The union of their needs, from one reporting typetracer per source rather than one per source
     per output.
+
+    With ``GRAPHED_PROJECTION_CACHE`` naming a directory, the answer is kept there under a key of
+    everything it is computed from (each output's recorded graph, its sources' forms, ``on_fail``
+    and the installed distributions), and a later run with the same key reads it back instead of
+    replaying. A key that misses a change (an editable install's edited behavior code) reads a
+    superset of the columns, or a column too few, which the read then raises on.
     """
-    return _buffers(*_replay(arrays, on_fail))
+    kept = os.environ.get(_KEPT_ENV)
+    key = _content_key(arrays, on_fail) if kept and arrays else None
+    if key is not None:
+        path = Path(kept, f"{key}.json")  # type: ignore[arg-type]
+        try:
+            stored = json.loads(path.read_text())
+        except (OSError, ValueError):
+            pass
+        else:
+            return BufferProjection(
+                {
+                    name: {c: BufferNeed(n) for c, n in needs.items()}
+                    for name, needs in stored.items()
+                }
+            )
+    result = _buffers(*_replay(arrays, on_fail))
+    if key is not None:
+        _keep(path, {name: dict(needs) for name, needs in result.read_buffers.items()})
+    return result
+
+
+_KEPT_ENV = "GRAPHED_PROJECTION_CACHE"
+
+
+def _keep(path: Path, doc: object) -> None:
+    """Write ``doc`` to ``path`` whole or not at all; a failed write only loses the reuse."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(doc, handle, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _content_key(arrays: Sequence[Array], on_fail: str) -> str | None:
+    """Return a digest of what ``arrays``' buffer projection is computed from, or ``None``.
+
+    Each node digests its op, params and inputs' digests, a source or External its form, so the
+    key depends on the recorded graph's content, never on node ids. ``None`` when a param or a
+    param has no JSON text.
+    """
+    session = arrays[0].session
+
+    def digest(*parts: object) -> str:
+        return hashlib.sha256("\x00".join(map(str, parts)).encode()).hexdigest()
+
+    def form_text(nid: int) -> str:
+        # the replay stands in another backend's form (a histogram's) by the External's input
+        form = session.form_of(nid)
+        tt = getattr(form, "tt", None)
+        return tt.layout.form.to_json() if isinstance(tt, ak.Array) else type(form).__name__
+
+    def source(nid: int) -> object:
+        return digest("source", session.source_name(nid), form_text(nid))
+
+    def op(nid: int, name: str, ins: list[object], params: Mapping[str, object]) -> object:
+        try:
+            text = json.dumps(dict(params), sort_keys=True)
+        except (TypeError, ValueError):
+            raise _UnkeyableError from None
+        return digest("op", name, text, *ins)
+
+    def external(nid: int, _fn: object, ins: list[object]) -> object:
+        return digest("external", form_text(nid), *ins)
+
+    memo: dict[int, object] = {}
+    try:
+        outputs = [
+            session.walk(a, source=source, op=op, external=external, memo=memo) for a in arrays
+        ]
+    except _UnkeyableError:
+        return None
+    return digest("graphed-projection-v1", on_fail, len(ak.behavior), _environment(), *outputs)
+
+
+class _UnkeyableError(Exception):
+    """A node whose params have no JSON text: its projection is not kept."""
 
 
 def _buffers(
