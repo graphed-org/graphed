@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from ..write import url_fs
+from ..write import info_or_none, url_fs
 from .store import (
     ENVIRONMENT_JOURNAL,
     Completed,
@@ -70,6 +70,7 @@ class FsspecStore:
             self.fs.makedirs(prefix, exist_ok=True)
         self._lock = threading.Lock()
         self._bad: set[str] = set()
+        self._tmp: str | None = None
         # protocol is a str, tuple or list by filesystem; the record cache key must be hashable
         self._protocol = str(self.fs.protocol)
         self._new_writer()
@@ -80,26 +81,54 @@ class FsspecStore:
         digest = Store.content_hash(data)
         path = f"{self.objects}/{digest}"
         if digest in self._bad or self._size(path) != len(data):
-            self.fs.pipe_file(path, data)
+            self._write(path, data)
             self._bad.discard(digest)
         return digest
 
     def _size(self, path: str) -> int | None:
         try:
-            size: int = self.fs.info(path)["size"]
-        except FileNotFoundError:
+            size: int | None = self.fs.info(path)["size"]
+        # any failure, not only FileNotFoundError (fsspec-xrootd's missing path is a plain
+        # OSError): rewriting a content-addressed blob is harmless, and confirming its absence
+        # would list objects/ on every put
+        except OSError:
             return None
         return size
+
+    def _write(self, path: str, data: bytes) -> None:
+        try:
+            self.fs.pipe_file(path, data)
+            return
+        # fsspec-xrootd 0.5.5 does not implement pipe_file
+        except NotImplementedError:
+            pass
+        # an open file fills in place, so it is written beside the store and renamed into place:
+        # a reader of the final name sees nothing or all of it. A failed write may leave its
+        # uniquely named temporary in <root>/.tmp, which nothing reads.
+        if self._tmp is None:
+            self.fs.makedirs(f"{self.root}/.tmp", exist_ok=True)
+            self._tmp = f"{self.root}/.tmp"
+        tmp = f"{self._tmp}/{uuid.uuid4().hex}"
+        with self.fs.open(tmp, "wb") as handle:
+            handle.write(data)
+        self.fs.mv(tmp, path)
 
     def get(self, digest: str) -> bytes | None:
         """Return the blob named ``digest``.
 
         ``None`` when it is absent or its bytes do not hash to it.
         """
+        path = f"{self.objects}/{digest}"
         try:
-            data: bytes = self.fs.cat_file(f"{self.objects}/{digest}")
+            # start and end spelled out: fsspec-xrootd 0.5.5's cat_file requires them
+            data: bytes = self.fs.cat_file(path, start=None, end=None)
         except FileNotFoundError:
             return None
+        except OSError:
+            if info_or_none(self.fs, path) is None:
+                return None
+            # written since the read, or the read failed: one more read answers which
+            data = self.fs.cat_file(path, start=None, end=None)
         if Store.content_hash(data) == digest:
             return data
         self._bad.add(digest)
@@ -154,11 +183,12 @@ class FsspecStore:
                 self._new_writer()
             seq = self._seq
             self._seq += 1
-        self.fs.pipe_file(f"{prefix}/{self._writer}-{seq:012d}", _record_line(record).encode())
+        self._write(f"{prefix}/{self._writer}-{seq:012d}", _record_line(record).encode())
 
     def _records(self, pattern: str) -> list[Any]:
         # the root is escaped because a user's path is data, not glob syntax
-        paths = sorted(self.fs.glob(pattern))
+        found = self.fs.glob(pattern, detail=True)
+        paths = sorted(found)
         if not paths:
             return []
         # async fsspec (2025.9 and older) returns a failed read in the list whatever on_error says
@@ -169,9 +199,9 @@ class FsspecStore:
         with _RECORDS_LOCK:
             missing = [path for path, key in zip(paths, keys, strict=True) if key not in _RECORDS]
         if missing:
-            data = self.fs.cat_ranges(
-                missing, [None] * len(missing), [None] * len(missing), **opts
-            )
+            # bounds from the listing: fsspec-xrootd's vector read cannot take None
+            ends = [found[path]["size"] for path in missing]
+            data = self.fs.cat_ranges(missing, [0] * len(missing), ends, **opts)
             for raw in data:
                 if isinstance(raw, Exception):
                     raise raw

@@ -89,8 +89,12 @@ class _ListProtocolFS:
     def find(self, prefix: str) -> list[str]:
         return [p for p in self.objects if p.startswith(prefix + "/")]
 
-    def glob(self, pattern: str) -> list[str]:
-        return [p for p in self.objects if fnmatch.fnmatchcase(p, pattern)]
+    def glob(self, pattern: str, detail: bool = False) -> dict[str, dict[str, int]]:
+        return {
+            p: {"size": len(data)}
+            for p, data in self.objects.items()
+            if fnmatch.fnmatchcase(p, pattern)
+        }
 
     def cat_ranges(
         self, paths: list[str], starts: list[Any], ends: list[Any], **_kw: Any
