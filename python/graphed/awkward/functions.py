@@ -36,6 +36,7 @@ from ..preserve.externals.correctionlib_external import (
     correction_form,
     correction_inputs,
 )
+from ..preserve.externals.onnx_external import feed_conflict
 from . import payloads
 from ._dispositions import GAK_ARG_FIXTURES as GAK_ARG_FIXTURES
 from ._dispositions import GAK_DISPOSITIONS as GAK_DISPOSITIONS
@@ -707,6 +708,10 @@ def onnx_inference(
         k: _parse_template([v], len(inputs), constants=False, groups=True)[0]
         for k, v in (kwargs or {}).items()
     }
+    if kw_entries:  # from the payload alone, as replay will see the model's inputs
+        why = feed_conflict(payloads.onnx_input_names(blob), (arg_entries, kw_entries))
+        if why is not None:
+            raise GraphedTypeError("onnx", capture(), why)
 
     def _fn(*vals: object) -> object:
         call = [_ml_matrix(e, vals) for e in arg_entries]
