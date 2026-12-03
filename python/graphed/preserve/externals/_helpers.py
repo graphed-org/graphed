@@ -191,9 +191,9 @@ def _strip_config_names(obj: Any) -> Any:
 # params["args"] (positional) / params["kwargs"] (keyword) route a node's graph inputs to the
 # callee's REAL signature. Entries: "$i" (input slot i), ["$i", "$j"] (a group — for ML plugins,
 # stacked into one feature matrix), or — where a plugin allows it — a constant (correctionlib's
-# systematic names). Stored in the IR as canonical-JSON strings (the ParamMap is scalar-typed);
-# accepted here as either the decoded structure or the JSON string. Replay obeys the template
-# exactly; an unknown shape is a loud PreserveError, never a guess.
+# systematic names; "$$x" is the constant "$x"). Stored in the IR as canonical-JSON strings (the
+# ParamMap is scalar-typed); accepted here as either the decoded structure or the JSON string.
+# Replay obeys the template exactly; an unknown shape is a loud PreserveError, never a guess.
 
 TemplateEntry = tuple[str, Any]  # ("slot", i) | ("group", [i, ...]) | ("const", value)
 
@@ -210,11 +210,13 @@ def _decode_spec(value: Any) -> Any:
 def _parse_entry(
     entry: Any, n_inputs: int, *, allow_constants: bool, allow_groups: bool
 ) -> TemplateEntry:
+    if allow_constants and isinstance(entry, str) and entry.startswith("$$"):
+        return ("const", entry[1:])
     if isinstance(entry, str) and entry.startswith("$"):
-        try:
-            i = int(entry[1:])
-        except ValueError as err:
-            raise PreserveError(f"call template slot {entry!r} is not '$<int>'") from err
+        if not entry[1:].isdecimal():  # int() would also take "$ 1", "$+1" and "$1_0"
+            escape = f"; write '${entry}' for the constant {entry!r}" if allow_constants else ""
+            raise PreserveError(f"call template slot {entry!r} is not '$<int>'{escape}")
+        i = int(entry[1:])
         if not 0 <= i < n_inputs:
             raise PreserveError(
                 f"call template slot {entry} out of range (node has {n_inputs} inputs)"

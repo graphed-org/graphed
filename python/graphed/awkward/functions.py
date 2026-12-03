@@ -574,13 +574,13 @@ def _named_template(
             args.append(f"${len(arrays)}")
             arrays.append(value)
             continue
-        try:  # no slot can resolve: a "$" constant has no escape in a template
-            _parse_template([value], 0, constants=True, groups=False)
-        except (TypeError, ValueError) as err:
+        if not isinstance(value, (str, int, float, bool)):
             raise _refused(
                 f"correction {name!r} input {key!r} takes an Array or a str, int or float "
-                f"constant not starting with '$'; got {value!r}"
-            ) from err
+                f"constant; got {value!r}"
+            )
+        if isinstance(value, str) and value.startswith("$"):
+            value = f"${value}"  # a keyword is never a slot: escape it as the constant it is
         args.append(value)
     return arrays, args
 
@@ -614,13 +614,14 @@ def apply_correction(
 
     Positionally, ``inputs`` are the correction's inputs in order. ``args=`` (e.g.
     ``["nominal", "$0", "$1"]``) instead spells the call as a template over them, with constants
-    where the correction takes one. Both record the same node as the keywords do: content-identity
-    descriptor, no path in the IR, inputs passed NATIVELY (awkward/numpy, jagged preserved) per
-    the template, which replay obeys identically. EVERY backend — in-process included — evaluates
-    through the correctionlib preserve plugin, rebuilt from the payload bytes under the recorded
-    template: in-process gets the plugin's flat-buffer evaluation instead of correctionlib's
-    per-call ``ak.transform`` wrapper. The recorded type is the one that plugin's call gives the
-    inputs' typetracers, as the installed correctionlib types it.
+    where the correction takes one; ``"$$up"`` is the constant ``"$up"``. Both record the same node
+    as the keywords do: content-identity descriptor, no path in the IR, inputs passed NATIVELY
+    (awkward/numpy, jagged preserved) per the template, which replay obeys identically. EVERY
+    backend — in-process included — evaluates through the correctionlib preserve plugin, rebuilt
+    from the payload bytes under the recorded template: in-process gets the plugin's flat-buffer
+    evaluation instead of correctionlib's per-call ``ak.transform`` wrapper. The recorded type is
+    the one that plugin's call gives the inputs' typetracers, as the installed correctionlib types
+    it.
 
     ``evaluator`` without ``args=`` is the path-based recording: ``payload`` must be a path and the
     callable is the evaluation, so nothing here checks it. With ``args=`` it is never called.
@@ -650,7 +651,7 @@ def apply_correction(
         arrays[0].session._mine(arrays, ("correction", capture()))
     try:
         _parse_template(args, len(arrays), constants=True, groups=False)
-    except (TypeError, ValueError) as err:
+    except TypeError as err:
         raise _refused(str(err)) from err
     params: dict[str, ParamValue] = {
         "name": name,
@@ -702,11 +703,14 @@ def onnx_inference(
     session = inputs[0].session
     session._mine(list(inputs), ("onnx", capture()))  # a foreign input outranks a bad template
     blob = _payload_bytes(payload, session)
-    arg_entries = _parse_template(args or [], len(inputs), constants=False, groups=True)
-    kw_entries = {
-        k: _parse_template([v], len(inputs), constants=False, groups=True)[0]
-        for k, v in (kwargs or {}).items()
-    }
+    try:
+        arg_entries = _parse_template(args or [], len(inputs), constants=False, groups=True)
+        kw_entries = {
+            k: _parse_template([v], len(inputs), constants=False, groups=True)[0]
+            for k, v in (kwargs or {}).items()
+        }
+    except TypeError as err:
+        raise GraphedTypeError("onnx", capture(), str(err)) from err
 
     def _fn(*vals: object) -> object:
         call = [_ml_matrix(e, vals) for e in arg_entries]
