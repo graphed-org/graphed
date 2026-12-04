@@ -13,6 +13,11 @@ Large chunks, lower memory
   each part as soon as its values are computed, so a task holds one part's array at a time; a part
   is written under a per-attempt ``.graphed-staging-*`` directory of its destination and takes its
   final name only once the task, ``reduce`` included, has succeeded (#343).
+* Writing parts to xrootd no longer leaves an empty ``.graphed-staging-*`` directory per part, and
+  a codec that writes nothing no longer fails its task there: a task removes its staging directory
+  entry by entry instead of through the filesystem's recursive ``rm``, which fsspec-xrootd cannot
+  apply to a directory, and logs a cleanup failure on the ``graphed.write`` logger instead of
+  hiding it (#348).
 * Building and running a plan holds less memory: no plan decodes every fused stage's members up
   front. ``GraphStore.nodes(members=False)`` leaves them out, and ``GraphStore.stage_members(id)``
   decodes one stage's. Building an aggregate, join or shuffle plan now decodes its IR once, without
@@ -116,6 +121,12 @@ Resuming survives an edit that changes nothing computed
   varied write's record types match from one run to the next. ``ak.concatenate`` returns an array's
   parameters in ``PYTHONHASHSEED`` order (scikit-hep/awkward#4570 proposes the fix upstream), and
   each of these encoders now writes form parameters in key order (#238).
+* Checkpoint and resume now work with a store on xrootd: ``run_resumable`` and ``resumable``
+  into a ``root://`` store write, reuse and read back every task and dead letter. A blob counts as
+  missing only once a listing confirms it, since fsspec-xrootd reports a missing path as a plain
+  ``OSError``; where ``pipe_file`` is missing, a blob or record is written under ``.tmp/`` and
+  renamed into place, so a reader never sees it half written; reads pass the ``start``/``end``
+  fsspec-xrootd requires (#350).
 
 ``reduce`` gets one value per output it was asked for
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
