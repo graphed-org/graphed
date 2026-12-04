@@ -12,7 +12,7 @@ from ...errors import GraphedTypeError
 from ...provenance import capture
 from ..errors import PreserveError
 from ._base import ExternalPlugin
-from ._helpers import TemplateEntry, json_bytes, memoized_model_hash, parse_call_template
+from ._helpers import TemplateEntry, TemplateRules, json_bytes, memoized_model_hash
 
 
 def correctionlib_content_hash(payload: bytes) -> str:
@@ -186,12 +186,19 @@ def _declared(payload: bytes, name: str, compound: bool) -> tuple[tuple[str, str
     return wanted
 
 
+#: a correction's inputs in order, constants where it takes one
+RULES = TemplateRules(
+    groups=False,
+    keywords=False,
+    named=False,
+    shape="a correction takes args= as a list in input order, not a mapping",
+)
+
+
 def _call_template(
     params: Mapping[str, Any], n_inputs: int
 ) -> tuple[list[TemplateEntry], dict[str, TemplateEntry]] | None:
-    return parse_call_template(
-        params, n_inputs, allow_constants=True, allow_groups=False, allow_kwargs=False
-    )
+    return RULES.parse(params, n_inputs)
 
 
 def check_correctionlib_params(params: Mapping[str, Any], payload: bytes, n_inputs: int) -> None:
@@ -202,15 +209,11 @@ def check_correctionlib_params(params: Mapping[str, Any], payload: bytes, n_inpu
     try:
         template = _call_template(params, n_inputs)
     except PreserveError as err:
-        raise _refused(str(err)) from err
+        raise _refused(f"correction {name!r}: {err}") from err
     if template is None:  # the legacy (systematic, inputs[0]) call
         taken, has_array = 2, n_inputs > 0
     else:
         args = template[0]
-        if len(args) == 1 and args[0][0] == "named":
-            raise _refused(
-                f"correction {name!r} takes args= as a list in input order, not a mapping"
-            )
         taken, has_array = len(args), any(kind == "slot" for kind, _ in args)
     if taken != len(wanted):
         raise _refused(
@@ -366,6 +369,7 @@ def _correctionlib_samples() -> list[bytes]:
 
 
 CORRECTIONLIB_PLUGIN = ExternalPlugin(
+    template=RULES,
     kind="correctionlib",
     content_hash=correctionlib_content_hash,
     evaluate=eval_correctionlib,

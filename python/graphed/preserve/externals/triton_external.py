@@ -14,12 +14,19 @@ from ...services import split_endpoint
 from ..errors import PreserveError
 from ._base import ExternalPlugin
 from ._helpers import (
+    TemplateRules,
     _as_event_array,
     _canonical_json_hash,
     _stack_feature_columns,
     ml_matrix,
-    parse_call_template,
     unstated_shape,
+)
+
+_RULES = TemplateRules(
+    constants=False,
+    keywords=False,
+    positional=False,
+    shape="triton inputs are NAMED: use the dict form of params['args']",
 )
 
 # ---- NVIDIA Triton (remote inference) -----------------------------------------------------------
@@ -104,14 +111,11 @@ def load_triton(payload: bytes, params: Mapping[str, Any]) -> Any:
 def eval_triton(resource: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     """Infer on the Triton server over ``inputs``, one value per event."""
     output_name = str(params.get("output_name", "y"))
-    template = parse_call_template(params, len(inputs), allow_kwargs=False)
+    template = _RULES.parse(params, len(inputs))
     if template is None:  # legacy: one named input
         named = {str(params.get("input_name", "x")): _stack_feature_columns(inputs)}
     else:
-        args, _ = template
-        if not (len(args) == 1 and args[0][0] == "named"):
-            raise PreserveError("triton inputs are NAMED: use the dict form of params['args']")
-        named = {name: ml_matrix(entry, inputs) for name, entry in args[0][1].items()}
+        named = {name: ml_matrix(entry, inputs) for name, entry in template[0][0][1].items()}
     requests = []
     for name, x in named.items():
         # the server checks the declared type, which only it knows; requests are FP32 models'
@@ -136,6 +140,7 @@ def _triton_samples() -> list[bytes]:
 
 
 TRITON_PLUGIN = ExternalPlugin(
+    template=_RULES,
     kind="triton_model",
     content_hash=triton_content_hash,
     evaluate=eval_triton,

@@ -13,12 +13,14 @@ from ._base import ExternalPlugin
 from ._helpers import (
     RowShape,
     TemplateEntry,
+    TemplateRules,
     _as_event_array,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
     row_shape,
 )
+
+_RULES = TemplateRules(constants=False)
 
 #: onnxruntime's input type strings whose element name is not numpy's
 _ORT_DTYPES = {"tensor(float)": "float32", "tensor(double)": "float64"}
@@ -106,7 +108,7 @@ def eval_onnx(session: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any
 
     # onnxruntime takes no implicit cast: feed each input the dtype the graph declares for it
     declared = {i.name: i.type for i in session.get_inputs()}
-    template = parse_call_template(params, len(inputs))
+    template = _RULES.parse(params, len(inputs))
     if template is None:  # legacy: one (-1, 1) feed
         name = str(params.get("input_name", "")) or session.get_inputs()[0].name
         feeds = {name: np.asarray(ak.to_numpy(ak.Array(inputs[0]))).reshape(-1, 1)}
@@ -155,7 +157,7 @@ def _check_onnx_params(params: Mapping[str, Any], payload: bytes, n_inputs: int)
             f"an ONNX node without args= feeds its first input alone; got {n_inputs} inputs",
         )
     try:
-        template = parse_call_template(params, n_inputs)
+        template = _RULES.parse(params, n_inputs)
     except PreserveError:
         return  # refuse_unread_inputs reports a malformed template at the user's line
     if template is not None and template[1]:  # keywords: a positional call records as it did
@@ -165,6 +167,7 @@ def _check_onnx_params(params: Mapping[str, Any], payload: bytes, n_inputs: int)
 
 
 ONNX_PLUGIN = ExternalPlugin(
+    template=_RULES,
     kind="onnx_model",
     content_hash=onnx_content_hash,
     evaluate=eval_onnx,

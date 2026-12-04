@@ -10,14 +10,23 @@ from ..errors import PreserveError
 from ._base import ExternalPlugin
 from ._helpers import (
     RowShape,
+    TemplateRules,
     _as_event_array,
     _stack_feature_columns,
     canonical_document_hash,
     json_bytes,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
     parse_json,
+)
+
+_RULES = TemplateRules(
+    constants=False,
+    keywords=False,
+    named=False,
+    arity=1,
+    shape="xgboost models take a single tabular matrix: the call template must be exactly one "
+    'positional group (e.g. [["$0", "$1"]])',
 )
 
 _DOMAIN = b"xgboost-json-v1"
@@ -161,15 +170,9 @@ def load_xgboost(payload: bytes, params: Mapping[str, Any]) -> Any:
 
 def eval_xgboost(booster: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     """Predict with the booster over ``inputs``, one value per event."""
-    template = parse_call_template(params, len(inputs), allow_kwargs=False)
+    template = _RULES.parse(params, len(inputs))
     if template is not None:
-        args, _ = template
-        if len(args) != 1 or args[0][0] not in ("group", "slot"):
-            raise PreserveError(
-                "xgboost models take a single tabular matrix: the call template must be "
-                'exactly one positional group (e.g. [["$0", "$1"]])'
-            )
-        matrix = ml_matrix(args[0], inputs)
+        matrix = ml_matrix(template[0][0], inputs)
     else:
         matrix = _stack_feature_columns(inputs)
     import numpy as np
@@ -197,6 +200,7 @@ def _xgboost_samples() -> list[bytes]:
 
 
 XGBOOST_PLUGIN = ExternalPlugin(
+    template=_RULES,
     kind="xgboost_model",
     content_hash=xgboost_content_hash,
     evaluate=eval_xgboost,

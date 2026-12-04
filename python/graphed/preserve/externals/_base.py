@@ -43,7 +43,13 @@ from ...provenance import capture
 from ...services import UnboundServiceError
 from ...varied import containers_in, expand
 from ..errors import PreserveError
-from ._helpers import _payload_bytes, model_form_params, refuse_unread_inputs
+from ._helpers import (
+    ANY_TEMPLATE,
+    TemplateRules,
+    _payload_bytes,
+    model_form_params,
+    refuse_unread_inputs,
+)
 
 ContentHash = Callable[[bytes], str]
 Load = Callable[[bytes, Mapping[str, Any]], Any]
@@ -108,6 +114,8 @@ class ExternalPlugin:
     #: ``False`` where the value is no array (a histogram fill): with no stated type its recorded
     #: form stays the first input's, unchecked, instead of being inferred
     array_value: bool = True
+    #: the call templates ``evaluate`` takes, read by it and by record time; ``None`` takes none
+    template: TemplateRules | None = ANY_TEMPLATE
 
 
 class ResourceCache:
@@ -303,7 +311,7 @@ def record_external(
     session._mine(inputs, ("external", capture()))  # a foreign input outranks a bad template
     if plugin.check_params is not None:
         plugin.check_params(params or {}, payload, len(inputs))
-    refuse_unread_inputs("external", params or {}, len(inputs))
+    refuse_unread_inputs("external", params or {}, len(inputs), plugin.template)
     if params and "service" in params:
         session.service_for(str(params["service"]))  # refuses an undeclared name
     content_hash = plugin.content_hash(payload)

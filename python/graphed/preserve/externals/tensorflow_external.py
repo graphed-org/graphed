@@ -14,13 +14,13 @@ from typing import Any
 
 from ._base import ExternalPlugin
 from ._helpers import (
+    ML_RULES,
     RowShape,
     _as_event_array,
     _stack_feature_columns,
     _strip_config_names,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
     row_shape,
 )
 
@@ -66,7 +66,7 @@ def load_tensorflow(payload: bytes, params: Mapping[str, Any]) -> Any:
 
 def eval_tensorflow(model: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     """Run the Keras model on ``inputs``, one value per event."""
-    template = parse_call_template(params, len(inputs))
+    template = ML_RULES.parse(params, len(inputs))
     if template is None:  # legacy: one stacked feature matrix
         out = model(_stack_feature_columns(inputs))
     else:
@@ -97,6 +97,7 @@ def _tensorflow_samples() -> list[bytes]:
 
 
 TENSORFLOW_PLUGIN = ExternalPlugin(
+    template=ML_RULES,
     kind="tensorflow_model",
     content_hash=tensorflow_content_hash,
     evaluate=eval_tensorflow,

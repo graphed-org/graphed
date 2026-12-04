@@ -11,6 +11,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -274,10 +275,68 @@ def parse_call_template(
     return (args, kwargs)
 
 
-def refuse_unread_inputs(op: str, params: Mapping[str, Any], n_inputs: int) -> None:
-    """Refuse a call template that leaves an input unread: it would be recorded, then ignored."""
+@dataclass(frozen=True)
+class TemplateRules:
+    """The call templates a plugin's callee takes: its replay and record time both parse by these.
+
+    The defaults take every form, as record time did before a plugin stated its rules.
+    """
+
+    constants: bool = True
+    groups: bool = True
+    keywords: bool = True
+    positional: bool = True  # ``args`` as a list
+    named: bool = True  # ``args`` as a ``{name: entry}`` mapping
+    arity: int | None = None  # the exact positional count, where the callee takes one
+    #: the refusal of a template of the wrong form or arity
+    shape: str = "this plugin's callee does not take a call template of this form"
+
+    def parse(
+        self, params: Any, n_inputs: int
+    ) -> tuple[list[TemplateEntry], dict[str, TemplateEntry]] | None:
+        """Parse ``params``' call template by these rules; ``None`` when it has none."""
+        template = parse_call_template(
+            params,
+            n_inputs,
+            allow_constants=self.constants,
+            allow_groups=self.groups,
+            allow_kwargs=self.keywords,
+        )
+        if template is not None:
+            args = template[0]
+            named = len(args) == 1 and args[0][0] == "named"
+            arity_ok = self.arity is None or named or len(args) == self.arity
+            if not (self.named if named else self.positional and arity_ok):
+                raise PreserveError(self.shape)
+        return template
+
+
+#: every form: record time's rules for a plugin that states none
+ANY_TEMPLATE = TemplateRules()
+#: a framework model called as ``model(*args, **kwargs)`` on feature matrices
+ML_RULES = TemplateRules(
+    constants=False,
+    named=False,
+    shape="this plugin's callee takes args= as a list, not named feeds",
+)
+
+
+def refuse_unread_inputs(
+    op: str,
+    params: Mapping[str, Any],
+    n_inputs: int,
+    rules: TemplateRules | None = ANY_TEMPLATE,
+) -> None:
+    """Refuse a call template the callee's ``rules`` refuse, or one that leaves an input unread.
+
+    ``rules=None`` takes no template. An unread input would be recorded, then ignored.
+    """
+    if rules is None:
+        if params.get("args") is not None or params.get("kwargs") is not None:
+            raise GraphedTypeError(op, capture(), "this plugin's callee takes no call template")
+        return
     try:
-        template = parse_call_template(params, n_inputs, allow_constants=True)
+        template = rules.parse(params, n_inputs)
     except PreserveError as err:
         raise GraphedTypeError(op, capture(), str(err)) from err
     if template is None:
