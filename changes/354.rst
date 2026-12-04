@@ -1,0 +1,6 @@
+.. under: 0.0.13 (unreleased)
+
+* An array from another backend, such as ``graphed.numpy``, passed to ``gak.apply_correction``,
+  ``onnx_inference``, ``unzip``, ``fields``, ``to_parquet``, or any ``gak`` function along a
+  negative axis (``sort``, ``sum(axis=-1)``) is now refused with a ``GraphedTypeError`` at the
+  user's line naming the awkward backend, instead of an internal ``AttributeError`` (#354).

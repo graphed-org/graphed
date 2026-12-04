@@ -14,8 +14,23 @@ from graphed.backend import ParamValue
 from graphed.errors import GraphedTypeError
 from graphed.provenance import capture
 
+from .backend import AwkwardForm
 
-def crosses_rows(arr: Array, axis: int | None) -> bool:
+
+def _awkward_form(op: str, arr: Array) -> AwkwardForm:
+    """Return an array's form; one on another backend is refused at the user's line."""
+    form = arr.session.form(arr)
+    if not isinstance(form, AwkwardForm):
+        raise GraphedTypeError(
+            op,
+            capture(),
+            "takes arrays on the awkward backend; got one on "
+            f"{type(arr.session.backend).__name__}",
+        )
+    return form
+
+
+def crosses_rows(op: str, arr: Array, axis: int | None) -> bool:
     """Return whether ``axis`` of ``arr`` is the row axis, so a chunk's value is not the whole's.
 
     ``None`` is every axis, the row axis among them. A negative axis counts up from each field's
@@ -25,7 +40,7 @@ def crosses_rows(arr: Array, axis: int | None) -> bool:
         return True
     if axis >= 0:
         return axis == 0
-    tracer = arr.session.form(arr).tt  # type: ignore[attr-defined]
+    tracer = _awkward_form(op, arr).tt
     low, high = tracer.layout.minmax_depth if hasattr(tracer, "layout") else (0, 0)
     return bool(low <= -axis <= high)
 
@@ -43,7 +58,7 @@ def _along_axis(
     ``unpaired`` is for an op that appends or crosses rows there, and pairs them on an inner axis.
     """
     head = inputs[0]
-    crosses = crosses_rows(head, axis)
+    crosses = crosses_rows(name, head, axis)
     rows_from = range(len(inputs)) if unpaired and crosses else None
     return head.session.record_op(
         name, list(inputs), params, reduction=crosses, rows_from=rows_from
