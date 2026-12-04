@@ -275,6 +275,11 @@ def parse_call_template(
     return (args, kwargs)
 
 
+def named_feeds(args: list[TemplateEntry]) -> dict[str, TemplateEntry] | None:
+    """Return the named-feed form's entries, or ``None`` for positional ``args``."""
+    return args[0][1] if len(args) == 1 and args[0][0] == "named" else None
+
+
 @dataclass(frozen=True)
 class TemplateRules:
     """The call templates a plugin's callee takes: its replay and record time both parse by these.
@@ -305,7 +310,7 @@ class TemplateRules:
         )
         if template is not None:
             args = template[0]
-            named = len(args) == 1 and args[0][0] == "named"
+            named = named_feeds(args) is not None
             arity_ok = (self.arity is None or len(args) == self.arity) and (
                 bool(args) or not self.needs_positional
             )
@@ -328,7 +333,7 @@ def refuse_unread_inputs(
     op: str,
     params: Mapping[str, Any],
     n_inputs: int,
-    rules: TemplateRules | None = ANY_TEMPLATE,
+    rules: TemplateRules | None,
 ) -> None:
     """Refuse a call template the callee's ``rules`` refuse, or one that leaves an input unread.
 

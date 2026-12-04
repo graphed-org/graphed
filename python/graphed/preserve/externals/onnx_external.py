@@ -17,6 +17,7 @@ from ._helpers import (
     _as_event_array,
     memoized_model_hash,
     ml_matrix,
+    named_feeds,
     row_shape,
 )
 
@@ -54,7 +55,7 @@ def feed_conflict(
 ) -> str | None:
     """Return why a parsed call template's feeds do not fit the model's ``inputs``, or ``None``."""
     args, kwargs = template
-    named = _named(args)
+    named = named_feeds(args)
     n_positional = 0 if named is not None else len(args)
     if n_positional > len(inputs):
         return (
@@ -68,11 +69,6 @@ def feed_conflict(
         if name in fed:
             return f"ONNX input {name!r} is fed twice: by args= and by keyword"
     return None
-
-
-def _named(args: list[TemplateEntry]) -> dict[str, TemplateEntry] | None:
-    """Return the named-feed form's entries, or ``None`` for positional ``args``."""
-    return args[0][1] if len(args) == 1 and args[0][0] == "named" else None
 
 
 def model_identity(model: Any) -> tuple[str, RowShape]:
@@ -118,7 +114,7 @@ def eval_onnx(session: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any
         args, kwargs = template
         # ONNX feeds are named — the natural form; positional entries take the declared order;
         # keywords are the model's named inputs
-        entries = _named(args)
+        entries = named_feeds(args)
         if entries is None:
             entries = dict(zip(declared, args, strict=False))  # feed_conflict bounds len(args)
         feeds = {name: ml_matrix(e, inputs) for name, e in {**entries, **kwargs}.items()}
