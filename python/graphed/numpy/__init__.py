@@ -730,7 +730,7 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
-__version__ = "0.0.11"
+__version__ = "0.0.12"
 
 
 def __dir__() -> list[str]:

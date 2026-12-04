@@ -1,8 +1,0 @@
-.. under: 0.0.12 (unreleased)
-
-* Recording a graph holds less per node: the store keeps one copy of each node's key (no second
-  copy in its intern table, a boxed payload descriptor), compiling runs only dead-code elimination
-  under the store lock and copies no arena, and a Session shares each distinct params mapping,
-  source line and row set between the nodes that hold it. ``head``, sampled ``materialize`` and
-  materialize's chunk-pairing checks walk the cone of their arrays instead of decoding the whole
-  graph. The compiled IR is unchanged. A recorded op's params are now a read-only mapping (#341).

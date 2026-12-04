@@ -1,7 +1,0 @@
-.. under: 0.0.13 (unreleased)
-
-* A ``gak.onnx_inference`` call with ``kwargs=`` now runs on every backend: replay feeds the
-  keyword entries as the model's named inputs, so it no longer fails out of process with "this
-  plugin's callee does not take keyword arguments". A keyword that names no model input, or an
-  input fed both positionally and by keyword, is refused at the user's line. Recorded plans are
-  unchanged (#357).

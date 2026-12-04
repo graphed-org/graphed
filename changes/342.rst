@@ -1,5 +1,0 @@
-.. under: 0.0.12 (unreleased)
-
-* ``gak.nan_to_num(x, nan=-0.0)`` (and ``np.nan_to_num`` on a deferred awkward array) fills NaNs with
-  ``-0.0`` as ``ak.nan_to_num`` does; the negative zero was dropped as the default and filled
-  ``+0.0`` (#342).

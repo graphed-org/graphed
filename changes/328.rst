@@ -1,5 +1,0 @@
-.. under: 0.0.12 (unreleased)
-
-* The table that makes a recording's equal payloads one object belongs to its Session, so the
-  payloads it holds are released with the Session instead of living for the rest of the process
-  (#328).
