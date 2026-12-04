@@ -160,7 +160,7 @@ def _check_onnx_params(params: Mapping[str, Any], payload: bytes, n_inputs: int)
         template = _RULES.parse(params, n_inputs)
     except PreserveError:
         return  # refuse_unread_inputs reports a malformed template at the user's line
-    if template is not None and template[1]:  # keywords: a positional call records as it did
+    if template is not None:
         inputs = memoized_model_hash("onnx", payload, _onnx_identity)[2]
         if (why := feed_conflict(inputs, template)) is not None:
             raise GraphedTypeError("external", capture(), why)

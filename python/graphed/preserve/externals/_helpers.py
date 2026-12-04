@@ -279,7 +279,7 @@ def parse_call_template(
 class TemplateRules:
     """The call templates a plugin's callee takes: its replay and record time both parse by these.
 
-    The defaults take every form, as record time did before a plugin stated its rules.
+    The defaults take every form.
     """
 
     constants: bool = True
@@ -288,6 +288,7 @@ class TemplateRules:
     positional: bool = True  # ``args`` as a list
     named: bool = True  # ``args`` as a ``{name: entry}`` mapping
     arity: int | None = None  # the exact positional count, where the callee takes one
+    needs_positional: bool = False  # keywords alone do not make a call
     #: the refusal of a template of the wrong form or arity
     shape: str = "this plugin's callee does not take a call template of this form"
 
@@ -305,7 +306,9 @@ class TemplateRules:
         if template is not None:
             args = template[0]
             named = len(args) == 1 and args[0][0] == "named"
-            arity_ok = self.arity is None or named or len(args) == self.arity
+            arity_ok = (self.arity is None or len(args) == self.arity) and (
+                bool(args) or not self.needs_positional
+            )
             if not (self.named if named else self.positional and arity_ok):
                 raise PreserveError(self.shape)
         return template
@@ -331,16 +334,14 @@ def refuse_unread_inputs(
 
     ``rules=None`` takes no template. An unread input would be recorded, then ignored.
     """
-    if rules is None:
-        if params.get("args") is not None or params.get("kwargs") is not None:
-            raise GraphedTypeError(op, capture(), "this plugin's callee takes no call template")
-        return
     try:
-        template = rules.parse(params, n_inputs)
+        template = (rules or ANY_TEMPLATE).parse(params, n_inputs)
     except PreserveError as err:
         raise GraphedTypeError(op, capture(), str(err)) from err
     if template is None:
         return
+    if rules is None:
+        raise GraphedTypeError(op, capture(), "this plugin's callee takes no call template")
     read: set[int] = set()
     entries = [*template[0], *template[1].values()]
     while entries:

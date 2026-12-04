@@ -14,14 +14,22 @@ from typing import Any
 
 from ._base import ExternalPlugin
 from ._helpers import (
-    ML_RULES,
     RowShape,
+    TemplateRules,
     _as_event_array,
     _stack_feature_columns,
     _strip_config_names,
     memoized_model_hash,
     ml_matrix,
     row_shape,
+)
+
+#: a Keras model's first input is positional; keywords ride beside it
+_RULES = TemplateRules(
+    constants=False,
+    named=False,
+    needs_positional=True,
+    shape="a Keras model takes args= as a non-empty list, its first input positional",
 )
 
 
@@ -66,7 +74,7 @@ def load_tensorflow(payload: bytes, params: Mapping[str, Any]) -> Any:
 
 def eval_tensorflow(model: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     """Run the Keras model on ``inputs``, one value per event."""
-    template = ML_RULES.parse(params, len(inputs))
+    template = _RULES.parse(params, len(inputs))
     if template is None:  # legacy: one stacked feature matrix
         out = model(_stack_feature_columns(inputs))
     else:
@@ -97,7 +105,7 @@ def _tensorflow_samples() -> list[bytes]:
 
 
 TENSORFLOW_PLUGIN = ExternalPlugin(
-    template=ML_RULES,
+    template=_RULES,
     kind="tensorflow_model",
     content_hash=tensorflow_content_hash,
     evaluate=eval_tensorflow,

@@ -191,7 +191,7 @@ RULES = TemplateRules(
     groups=False,
     keywords=False,
     named=False,
-    shape="a correction takes args= as a list in input order, not a mapping",
+    shape="takes args= as a list in input order, not a mapping",
 )
 
 
