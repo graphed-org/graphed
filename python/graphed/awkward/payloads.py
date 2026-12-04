@@ -133,7 +133,7 @@ def onnx_weights_descriptor(payload: bytes) -> PayloadDescriptor:
     """Describe an ONNX model payload's bytes."""
     from graphed.preserve.externals._helpers import memoized_model_hash
 
-    content_hash, opset, io_schema, _ = memoized_model_hash(
+    content_hash, opset, io_schema, _, _ = memoized_model_hash(
         "onnx-descriptor", payload, _onnx_identity
     )
     return PayloadDescriptor(
@@ -153,14 +153,23 @@ def onnx_row_shape(payload: bytes) -> tuple[int, ...] | None:
     return memoized_model_hash("onnx-descriptor", payload, _onnx_identity)[3]
 
 
-def _onnx_identity(payload: bytes) -> tuple[str, str, str, tuple[int, ...] | None]:
+def onnx_input_names(payload: bytes) -> tuple[str, ...]:
+    """Return an ONNX payload's feedable inputs in order, as onnxruntime's ``get_inputs``."""
+    from graphed.preserve.externals._helpers import memoized_model_hash
+
+    return memoized_model_hash("onnx-descriptor", payload, _onnx_identity)[4]
+
+
+def _onnx_identity(
+    payload: bytes,
+) -> tuple[str, str, str, tuple[int, ...] | None, tuple[str, ...]]:
     import onnx
 
-    from graphed.preserve.externals.onnx_external import model_identity
+    from graphed.preserve.externals.onnx_external import model_identity, model_inputs
 
     model = onnx.load_from_string(payload)  # a model onnx cannot load raises here
     content_hash, shape = model_identity(model)
     opset = ",".join(str(o.version) for o in model.opset_import)
     ins = ",".join(i.name for i in model.graph.input)
     outs = ",".join(o.name for o in model.graph.output)
-    return content_hash, opset, f"{ins}->{outs}", shape
+    return content_hash, opset, f"{ins}->{outs}", shape, model_inputs(model)

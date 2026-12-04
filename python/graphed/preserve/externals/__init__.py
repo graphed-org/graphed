@@ -24,6 +24,7 @@ from ._base import (
     sha256_bytes,
     validate_plugin,
 )
+from ._helpers import TemplateRules
 from .correctionlib_external import CORRECTIONLIB_PLUGIN
 from .histogram_external import HISTOGRAM_PLUGIN
 from .jax_external import JAX_PLUGIN
@@ -58,6 +59,7 @@ __all__ = [
     "Load",
     "ResourceCache",
     "SynthesizePayload",
+    "TemplateRules",
     "evaluate_external",
     "get_plugin",
     "record_external",

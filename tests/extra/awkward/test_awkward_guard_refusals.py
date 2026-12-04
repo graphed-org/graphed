@@ -22,7 +22,7 @@ def test_a_call_template_that_is_not_a_list_is_refused() -> None:
 
 
 def test_a_call_template_slot_past_the_inputs_is_refused() -> None:
-    with pytest.raises(ValueError, match=r"slot \$1 out of range \(1 inputs\)"):
+    with pytest.raises(TypeError, match=r"slot \$1 out of range \(node has 1 inputs\)"):
         _parse_template(["$1"], 1, constants=True, groups=False)
 
 

@@ -11,6 +11,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -191,9 +192,9 @@ def _strip_config_names(obj: Any) -> Any:
 # params["args"] (positional) / params["kwargs"] (keyword) route a node's graph inputs to the
 # callee's REAL signature. Entries: "$i" (input slot i), ["$i", "$j"] (a group — for ML plugins,
 # stacked into one feature matrix), or — where a plugin allows it — a constant (correctionlib's
-# systematic names). Stored in the IR as canonical-JSON strings (the ParamMap is scalar-typed);
-# accepted here as either the decoded structure or the JSON string. Replay obeys the template
-# exactly; an unknown shape is a loud PreserveError, never a guess.
+# systematic names; "$$x" is the constant "$x"). Stored in the IR as canonical-JSON strings (the
+# ParamMap is scalar-typed); accepted here as either the decoded structure or the JSON string.
+# Replay obeys the template exactly; an unknown shape is a loud PreserveError, never a guess.
 
 TemplateEntry = tuple[str, Any]  # ("slot", i) | ("group", [i, ...]) | ("const", value)
 
@@ -210,11 +211,15 @@ def _decode_spec(value: Any) -> Any:
 def _parse_entry(
     entry: Any, n_inputs: int, *, allow_constants: bool, allow_groups: bool
 ) -> TemplateEntry:
+    if allow_constants and isinstance(entry, str) and entry.startswith("$$"):
+        return ("const", entry[1:])
     if isinstance(entry, str) and entry.startswith("$"):
-        try:
-            i = int(entry[1:])
-        except ValueError as err:
-            raise PreserveError(f"call template slot {entry!r} is not '$<int>'") from err
+        digits = entry[1:]
+        # int() also takes " 1", "1_0" and non-ASCII digits
+        if not (digits.isascii() and digits.isdecimal()):
+            escape = f"; write '${entry}' for the constant {entry!r}" if allow_constants else ""
+            raise PreserveError(f"call template slot {entry!r} is not '$<int>'{escape}")
+        i = int(digits)
         if not 0 <= i < n_inputs:
             raise PreserveError(
                 f"call template slot {entry} out of range (node has {n_inputs} inputs)"
@@ -274,14 +279,78 @@ def parse_call_template(
     return (args, kwargs)
 
 
-def refuse_unread_inputs(op: str, params: Mapping[str, Any], n_inputs: int) -> None:
-    """Refuse a call template that leaves an input unread: it would be recorded, then ignored."""
+def named_feeds(args: list[TemplateEntry]) -> dict[str, TemplateEntry] | None:
+    """Return the named-feed form's entries, or ``None`` for positional ``args``."""
+    return args[0][1] if len(args) == 1 and args[0][0] == "named" else None
+
+
+@dataclass(frozen=True)
+class TemplateRules:
+    """The call templates a plugin's callee takes: its replay and record time both parse by these.
+
+    The defaults take every form.
+    """
+
+    constants: bool = True
+    groups: bool = True
+    keywords: bool = True
+    positional: bool = True  # ``args`` as a list
+    named: bool = True  # ``args`` as a ``{name: entry}`` mapping
+    arity: int | None = None  # the exact positional count, where the callee takes one
+    needs_positional: bool = False  # keywords alone do not make a call
+    #: the refusal of a template of the wrong form or arity
+    shape: str = "this plugin's callee does not take a call template of this form"
+
+    def parse(
+        self, params: Any, n_inputs: int
+    ) -> tuple[list[TemplateEntry], dict[str, TemplateEntry]] | None:
+        """Parse ``params``' call template by these rules; ``None`` when it has none."""
+        template = parse_call_template(
+            params,
+            n_inputs,
+            allow_constants=self.constants,
+            allow_groups=self.groups,
+            allow_kwargs=self.keywords,
+        )
+        if template is not None:
+            args = template[0]
+            named = named_feeds(args) is not None
+            arity_ok = (self.arity is None or len(args) == self.arity) and (
+                bool(args) or not self.needs_positional
+            )
+            if not (self.named if named else self.positional and arity_ok):
+                raise PreserveError(self.shape)
+        return template
+
+
+#: every form: record time's rules for a plugin that states none
+ANY_TEMPLATE = TemplateRules()
+#: a framework model called as ``model(*args, **kwargs)`` on feature matrices
+ML_RULES = TemplateRules(
+    constants=False,
+    named=False,
+    shape="this plugin's callee takes args= as a list, not named feeds",
+)
+
+
+def refuse_unread_inputs(
+    op: str,
+    params: Mapping[str, Any],
+    n_inputs: int,
+    rules: TemplateRules | None,
+) -> None:
+    """Refuse a call template the callee's ``rules`` refuse, or one that leaves an input unread.
+
+    ``rules=None`` takes no template. An unread input would be recorded, then ignored.
+    """
     try:
-        template = parse_call_template(params, n_inputs, allow_constants=True)
+        template = (rules or ANY_TEMPLATE).parse(params, n_inputs)
     except PreserveError as err:
         raise GraphedTypeError(op, capture(), str(err)) from err
     if template is None:
         return
+    if rules is None:
+        raise GraphedTypeError(op, capture(), "this plugin's callee takes no call template")
     read: set[int] = set()
     entries = [*template[0], *template[1].values()]
     while entries:

@@ -14,11 +14,11 @@ from ...provenance import capture
 from ..errors import PreserveError
 from ._base import ExternalPlugin
 from ._helpers import (
+    ML_RULES,
     _as_event_array,
     _stack_feature_columns,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
     unstated_shape,
 )
 
@@ -59,7 +59,7 @@ def eval_pytorch(model: Any, params: Mapping[str, Any], inputs: list[Any]) -> An
     """Run the TorchScript model on ``inputs``, one value per event."""
     import torch
 
-    template = parse_call_template(params, len(inputs))
+    template = ML_RULES.parse(params, len(inputs))
     dtype = _input_dtype(model, params)
 
     # torch keeps numpy's strides and its matmul rounds by layout: order="F" is a pandas-fed matrix
@@ -146,6 +146,7 @@ def _pytorch_samples() -> list[bytes]:
 
 
 PYTORCH_PLUGIN = ExternalPlugin(
+    template=ML_RULES,
     kind="pytorch_model",
     content_hash=pytorch_content_hash,
     evaluate=eval_pytorch,

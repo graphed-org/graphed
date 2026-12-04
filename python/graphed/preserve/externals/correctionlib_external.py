@@ -12,7 +12,7 @@ from ...errors import GraphedTypeError
 from ...provenance import capture
 from ..errors import PreserveError
 from ._base import ExternalPlugin
-from ._helpers import TemplateEntry, json_bytes, memoized_model_hash, parse_call_template
+from ._helpers import TemplateRules, json_bytes, memoized_model_hash
 
 
 def correctionlib_content_hash(payload: bytes) -> str:
@@ -186,12 +186,13 @@ def _declared(payload: bytes, name: str, compound: bool) -> tuple[tuple[str, str
     return wanted
 
 
-def _call_template(
-    params: Mapping[str, Any], n_inputs: int
-) -> tuple[list[TemplateEntry], dict[str, TemplateEntry]] | None:
-    return parse_call_template(
-        params, n_inputs, allow_constants=True, allow_groups=False, allow_kwargs=False
-    )
+#: a correction's inputs in order, constants where it takes one
+_RULES = TemplateRules(
+    groups=False,
+    keywords=False,
+    named=False,
+    shape="takes args= as a list in input order, not a mapping",
+)
 
 
 def check_correctionlib_params(params: Mapping[str, Any], payload: bytes, n_inputs: int) -> None:
@@ -200,17 +201,13 @@ def check_correctionlib_params(params: Mapping[str, Any], payload: bytes, n_inpu
     declared = _declared(payload, name, bool(params.get("compound", False)))
     wanted = tuple(n for n, _ in declared)
     try:
-        template = _call_template(params, n_inputs)
+        template = _RULES.parse(params, n_inputs)
     except PreserveError as err:
-        raise _refused(str(err)) from err
+        raise _refused(f"correction {name!r}: {err}") from err
     if template is None:  # the legacy (systematic, inputs[0]) call
         taken, has_array = 2, n_inputs > 0
     else:
         args = template[0]
-        if len(args) == 1 and args[0][0] == "named":
-            raise _refused(
-                f"correction {name!r} takes args= as a list in input order, not a mapping"
-            )
         taken, has_array = len(args), any(kind == "slot" for kind, _ in args)
     if taken != len(wanted):
         raise _refused(
@@ -253,7 +250,7 @@ def _call(corr: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     import awkward as ak
     import numpy as np
 
-    template = _call_template(params, len(inputs))
+    template = _RULES.parse(params, len(inputs))
     if template is None:  # the legacy (systematic, inputs[0]) shape, unchanged
         systematic = str(params.get("systematic", "nominal"))
         x = np.asarray(ak.to_numpy(ak.Array(inputs[0])), dtype="float64")
@@ -305,7 +302,7 @@ def correction_form(params: Mapping[str, Any], inputs: list[Any]) -> Any:
 
     if not any(isinstance(x, ak.Array) for x in inputs):  # a scalar stays a scalar
         return ak.typetracer.create_unknown_scalar(np.float64)
-    template = _call_template(params, len(inputs))
+    template = _RULES.parse(params, len(inputs))
     entries = [("const", ""), ("slot", 0)] if template is None else template[0]
     kinds = tuple("real" if kind == "slot" else _constant_kind(v) for kind, v in entries)
     try:
@@ -366,6 +363,7 @@ def _correctionlib_samples() -> list[bytes]:
 
 
 CORRECTIONLIB_PLUGIN = ExternalPlugin(
+    template=_RULES,
     kind="correctionlib",
     content_hash=correctionlib_content_hash,
     evaluate=eval_correctionlib,
