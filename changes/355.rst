@@ -1,0 +1,8 @@
+.. under: 0.0.13 (unreleased)
+
+* A string constant that starts with ``$``, such as a correctionlib category key, can now be
+  passed through a call template: ``"$$up"`` is the constant ``"$up"``, and an unescaped
+  ``"$up"`` is refused at the user's line naming the escape instead of failing with ``invalid
+  literal for int()``. A keyword input to ``gak.apply_correction`` passes it as written
+  (``syst="$up"``). A slot is ``$`` then decimal digits, so ``"$1_0"`` or ``"$ 1"`` no longer
+  select an input. Recorded plans are unchanged (#355).

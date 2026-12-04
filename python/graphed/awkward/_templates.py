@@ -6,40 +6,28 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
 
 import awkward as ak
 import numpy as np
 
-_TemplateEntry = tuple[str, Any]  # ("slot", i) | ("group", [i, ...]) | ("const", value)
+from ..preserve.errors import PreserveError
+from ..preserve.externals._helpers import TemplateEntry, _parse_entry
 
 
 def _parse_template(
     spec: object, n_inputs: int, *, constants: bool, groups: bool
-) -> list[_TemplateEntry]:
+) -> list[TemplateEntry]:
     if not isinstance(spec, list):
         raise TypeError("a call template's args must be a list (use kwargs= for keywords)")
-    entries: list[_TemplateEntry] = []
-    for entry in spec:
-        if isinstance(entry, str) and entry.startswith("$"):
-            i = int(entry[1:])
-            if not 0 <= i < n_inputs:
-                raise ValueError(f"call template slot {entry} out of range ({n_inputs} inputs)")
-            entries.append(("slot", i))
-        elif isinstance(entry, list):
-            if not groups:
-                raise TypeError("this callee takes scalar/array arguments, not stacked groups")
-            entries.append(("group", [int(e[1:]) for e in entry]))
-        elif constants and isinstance(entry, (str, int, float, bool)):
-            entries.append(("const", entry))
-        else:
-            raise TypeError(
-                f"call template entry {entry!r} is not a slot, group, or allowed constant"
-            )
-    return entries
+    try:  # replay's entry parser, so an entry means here what it means on replay
+        return [
+            _parse_entry(e, n_inputs, allow_constants=constants, allow_groups=groups) for e in spec
+        ]
+    except PreserveError as err:
+        raise TypeError(str(err)) from err
 
 
-def _ml_matrix(entry: _TemplateEntry, vals: Sequence[object]) -> object:
+def _ml_matrix(entry: TemplateEntry, vals: Sequence[object]) -> object:
     kind, value = entry
     idxs = [value] if kind == "slot" else list(value)
     cols = [np.asarray(ak.to_numpy(ak.Array(vals[i])), dtype="float32") for i in idxs]
