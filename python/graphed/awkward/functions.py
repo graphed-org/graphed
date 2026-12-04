@@ -31,12 +31,13 @@ from graphed.varied import Varied, boundary_refusal, expand, expand_tuple, narro
 
 from ..preserve.externals._helpers import _payload_bytes, model_form_params, refuse_unread_inputs
 from ..preserve.externals.correctionlib_external import (
+    CORRECTIONLIB_PLUGIN,
     _refused,
     check_correctionlib_params,
     correction_form,
     correction_inputs,
 )
-from ..preserve.externals.onnx_external import feed_conflict
+from ..preserve.externals.onnx_external import ONNX_PLUGIN, feed_conflict
 from . import payloads
 from ._dispositions import GAK_ARG_FIXTURES as GAK_ARG_FIXTURES
 from ._dispositions import GAK_DISPOSITIONS as GAK_DISPOSITIONS
@@ -662,7 +663,7 @@ def apply_correction(
     }
     check_correctionlib_params(params, blob, len(arrays))
     session = arrays[0].session
-    refuse_unread_inputs("correction", params, len(arrays))
+    refuse_unread_inputs("correction", params, len(arrays), CORRECTIONLIB_PLUGIN.template)
     descriptor = payloads.correctionlib_contents_descriptor(blob, name)
     form = correction_form(params, [_awkward_form("correction", a).tt for a in arrays])
     return session.record_external(
@@ -728,7 +729,7 @@ def onnx_inference(
         params["args"] = json.dumps(args, sort_keys=False)
     if kwargs is not None:
         params["kwargs"] = json.dumps(kwargs, sort_keys=True)
-    refuse_unread_inputs("onnx", params, len(inputs))
+    refuse_unread_inputs("onnx", params, len(inputs), ONNX_PLUGIN.template)
     descriptor = payloads.onnx_weights_descriptor(blob)
     forms = [_awkward_form("onnx", a) for a in inputs]
     form_params = model_form_params(payloads.onnx_row_shape(blob))

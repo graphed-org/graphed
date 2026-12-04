@@ -12,12 +12,12 @@ from typing import Any
 
 from ._base import ExternalPlugin
 from ._helpers import (
+    ML_RULES,
     RowShape,
     _as_event_array,
     _stack_feature_columns,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
     row_shape,
 )
 
@@ -70,7 +70,7 @@ def eval_jax(exported: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any
     """Call the exported function on ``inputs``, one value per event."""
     import numpy as np
 
-    template = parse_call_template(params, len(inputs))
+    template = ML_RULES.parse(params, len(inputs))
     if template is None:  # legacy: one stacked feature matrix
         arrays, kwarrays = [_stack_feature_columns(inputs)], {}
     else:
@@ -100,6 +100,7 @@ def _jax_samples() -> list[bytes]:
 
 
 JAX_PLUGIN = ExternalPlugin(
+    template=ML_RULES,
     kind="jax_export",
     content_hash=jax_content_hash,
     evaluate=eval_jax,

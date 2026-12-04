@@ -106,6 +106,7 @@ def _histogram_synthesize(params: Mapping[str, Any], recorded_hash: str) -> byte
 
 
 HISTOGRAM_PLUGIN = ExternalPlugin(
+    template=None,  # a fill's inputs are its axes and weights, in its own params
     kind="histogram",
     content_hash=histogram_content_hash,
     evaluate=eval_histogram,

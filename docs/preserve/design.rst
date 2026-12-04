@@ -524,7 +524,11 @@ obeys it exactly:
   many weight inputs — and several weight inputs multiply together into one fill weight.
 
 A plugin whose callee cannot honor a shape says so rather than guessing: XGBoost takes exactly
-one tabular matrix, and the named-protocol plugins reject Python keyword arguments. Omitting
+one tabular matrix, and Triton takes only named inputs. Each plugin states the shapes its
+callee takes once, as ``ExternalPlugin(template=TemplateRules(...))`` (constants, groups,
+keywords, the list and named forms, an exact positional count), and both replay and recording
+parse by that statement, so a template replay would refuse is refused at the user's line; a
+plugin that takes no template states ``template=None``. Omitting
 the template entirely selects the original single-input convention, so bundles written before
 templates existed still mean what they meant.
 

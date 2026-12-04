@@ -13,12 +13,15 @@ from ._base import ExternalPlugin
 from ._helpers import (
     RowShape,
     TemplateEntry,
+    TemplateRules,
     _as_event_array,
     memoized_model_hash,
     ml_matrix,
-    parse_call_template,
+    named_feeds,
     row_shape,
 )
+
+_RULES = TemplateRules(constants=False)
 
 #: onnxruntime's input type strings whose element name is not numpy's
 _ORT_DTYPES = {"tensor(float)": "float32", "tensor(double)": "float64"}
@@ -52,7 +55,7 @@ def feed_conflict(
 ) -> str | None:
     """Return why a parsed call template's feeds do not fit the model's ``inputs``, or ``None``."""
     args, kwargs = template
-    named = _named(args)
+    named = named_feeds(args)
     n_positional = 0 if named is not None else len(args)
     if n_positional > len(inputs):
         return (
@@ -66,11 +69,6 @@ def feed_conflict(
         if name in fed:
             return f"ONNX input {name!r} is fed twice: by args= and by keyword"
     return None
-
-
-def _named(args: list[TemplateEntry]) -> dict[str, TemplateEntry] | None:
-    """Return the named-feed form's entries, or ``None`` for positional ``args``."""
-    return args[0][1] if len(args) == 1 and args[0][0] == "named" else None
 
 
 def model_identity(model: Any) -> tuple[str, RowShape]:
@@ -106,7 +104,7 @@ def eval_onnx(session: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any
 
     # onnxruntime takes no implicit cast: feed each input the dtype the graph declares for it
     declared = {i.name: i.type for i in session.get_inputs()}
-    template = parse_call_template(params, len(inputs))
+    template = _RULES.parse(params, len(inputs))
     if template is None:  # legacy: one (-1, 1) feed
         name = str(params.get("input_name", "")) or session.get_inputs()[0].name
         feeds = {name: np.asarray(ak.to_numpy(ak.Array(inputs[0]))).reshape(-1, 1)}
@@ -116,7 +114,7 @@ def eval_onnx(session: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any
         args, kwargs = template
         # ONNX feeds are named — the natural form; positional entries take the declared order;
         # keywords are the model's named inputs
-        entries = _named(args)
+        entries = named_feeds(args)
         if entries is None:
             entries = dict(zip(declared, args, strict=False))  # feed_conflict bounds len(args)
         feeds = {name: ml_matrix(e, inputs) for name, e in {**entries, **kwargs}.items()}
@@ -155,16 +153,17 @@ def _check_onnx_params(params: Mapping[str, Any], payload: bytes, n_inputs: int)
             f"an ONNX node without args= feeds its first input alone; got {n_inputs} inputs",
         )
     try:
-        template = parse_call_template(params, n_inputs)
+        template = _RULES.parse(params, n_inputs)
     except PreserveError:
         return  # refuse_unread_inputs reports a malformed template at the user's line
-    if template is not None and template[1]:  # keywords: a positional call records as it did
+    if template is not None:
         inputs = memoized_model_hash("onnx", payload, _onnx_identity)[2]
         if (why := feed_conflict(inputs, template)) is not None:
             raise GraphedTypeError("external", capture(), why)
 
 
 ONNX_PLUGIN = ExternalPlugin(
+    template=_RULES,
     kind="onnx_model",
     content_hash=onnx_content_hash,
     evaluate=eval_onnx,
