@@ -1,0 +1,10 @@
+.. under: 0.0.13 (unreleased)
+
+* A model or correction call whose ``args=``/``kwargs=`` template the plugin cannot replay is now
+  refused at the user's line when it is recorded, instead of recording and failing when the plan
+  runs out of process: keyword feeds, constants or positional inputs to Triton; keyword feeds,
+  constants, named feeds or more than one matrix to XGBoost; constants or named feeds to
+  TensorFlow, PyTorch and JAX; a Keras call with keywords alone; constants or more positional
+  entries than the model has inputs to ONNX; and any template on a histogram fill, which ignored
+  it. Each ``ExternalPlugin`` states the templates it takes as ``template=TemplateRules(...)``,
+  which replay and recording both read. Accepted plans record unchanged (#358).
