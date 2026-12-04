@@ -234,6 +234,29 @@ Models and corrections
   ``string``, including a ``systematic=`` call on a correction whose first input is not a
   string) is refused with ``GraphedTypeError`` at the recording line, as correctionlib refuses
   it; it used to fail when the node ran (#311).
+* An array from another backend, such as ``graphed.numpy``, passed to ``gak.apply_correction``,
+  ``onnx_inference``, ``unzip``, ``fields``, ``to_parquet``, or any ``gak`` function along a
+  negative axis (``sort``, ``sum(axis=-1)``) is now refused with a ``GraphedTypeError`` at the
+  user's line naming the awkward backend, instead of an internal ``AttributeError`` (#354).
+* A string constant that starts with ``$``, such as a correctionlib category key, can now be
+  passed through a call template: ``"$$up"`` is the constant ``"$up"``, and an unescaped
+  ``"$up"`` is refused at the user's line naming the escape instead of failing with ``invalid
+  literal for int()``. A keyword input to ``gak.apply_correction`` passes it as written
+  (``syst="$up"``). A slot is ``$`` then decimal digits, so ``"$1_0"`` or ``"$ 1"`` no longer
+  select an input. Recorded plans are unchanged (#355).
+* A ``gak.onnx_inference`` call with ``kwargs=`` now runs on every backend: replay feeds the
+  keyword entries as the model's named inputs, so it no longer fails out of process with "this
+  plugin's callee does not take keyword arguments". A keyword that names no model input, or an
+  input fed both positionally and by keyword, is refused at the user's line. Recorded plans are
+  unchanged (#357).
+* A model or correction call whose ``args=``/``kwargs=`` template the plugin cannot replay is now
+  refused at the user's line when it is recorded, instead of recording and failing when the plan
+  runs out of process: keyword feeds, constants or positional inputs to Triton; keyword feeds,
+  constants, named feeds or more than one matrix to XGBoost; constants or named feeds to
+  TensorFlow, PyTorch and JAX; a Keras call with keywords alone; constants or more positional
+  entries than the model has inputs to ONNX; and any template on a histogram fill, which ignored
+  it. Each ``ExternalPlugin`` states the templates it takes as ``template=TemplateRules(...)``,
+  which replay and recording both read. Accepted plans record unchanged (#358).
 
 A function awkward cannot trace needs no ``output_type=``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
