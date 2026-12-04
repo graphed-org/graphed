@@ -12,7 +12,7 @@ import json
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ParamSpec, cast
+from typing import Any, ParamSpec
 
 import awkward as ak
 import numpy as np
@@ -43,6 +43,7 @@ from ._dispositions import GakArgFixture as GakArgFixture
 from ._dispositions import GakSlot as GakSlot
 from ._params import (
     _along_axis,
+    _awkward_form,
     _cartesian_params,
     _comb_params,
     _reduce,
@@ -433,7 +434,7 @@ def local_index(arr: Array, axis: int = -1) -> Array:
 def concatenate(arrays: Sequence[object], axis: int = 0) -> Array:
     """Record ``ak.concatenate`` of ``arrays`` along ``axis``."""
     inputs, params = _operands("concatenate", list(arrays))
-    if params and crosses_rows(inputs[0], axis):
+    if params and crosses_rows("concatenate", inputs[0], axis):
         raise GraphedTypeError(
             "concatenate",
             capture(),
@@ -661,7 +662,7 @@ def apply_correction(
     session = arrays[0].session
     refuse_unread_inputs("correction", params, len(arrays))
     descriptor = payloads.correctionlib_contents_descriptor(blob, name)
-    form = correction_form(params, [cast("AwkwardForm", session.form(a)).tt for a in arrays])
+    form = correction_form(params, [_awkward_form("correction", a).tt for a in arrays])
     return session.record_external(
         "correction",
         # call=None: the plugin owns evaluation on every backend (see _TemplateExternal)
@@ -720,7 +721,7 @@ def onnx_inference(
         params["kwargs"] = json.dumps(kwargs, sort_keys=True)
     refuse_unread_inputs("onnx", params, len(inputs))
     descriptor = payloads.onnx_weights_descriptor(blob)
-    forms = [cast("AwkwardForm", session.form(a)) for a in inputs]
+    forms = [_awkward_form("onnx", a) for a in inputs]
     form_params = model_form_params(payloads.onnx_row_shape(blob))
     return session.record_external(
         "onnx",
@@ -788,7 +789,7 @@ def unflatten(arr: Array, counts: Array | int, axis: int = 0) -> Array:
     """
     if isinstance(counts, int):
         # n > 1 groups rows across a chunk edge; array counts are checked against each chunk's rows
-        reduction = counts != 1 and crosses_rows(arr, axis)
+        reduction = counts != 1 and crosses_rows("ak.unflatten", arr, axis)
         params: dict[str, ParamValue] = {"axis": axis, "counts": counts}
         return arr.session.record_op("ak.unflatten", [arr], params, reduction=reduction)
     return arr.session.record_op("ak.unflatten", [arr, counts], {"axis": axis})
@@ -892,8 +893,7 @@ def broadcast_arrays(*arrays: object, depth_limit: int | None = None) -> tuple[A
 
 def unzip(arr: Array) -> tuple[Array, ...]:
     """One recorded field op per record field (the field list comes from the typetracer form)."""
-    form = arr.session.form(arr)
-    return tuple(arr[name] for name in form.tt.fields)  # type: ignore[attr-defined]
+    return tuple(arr[name] for name in _awkward_form("gak.unzip", arr).tt.fields)
 
 
 def to_list(arr: Array) -> list[object]:
@@ -930,7 +930,7 @@ def without_parameters(arr: Array) -> Array:
 # ---- M19: introspection + peeking conveniences (parity plan P3.8) ----------------------------
 def fields(arr: Array) -> list[str]:
     """Record-field names from the FORM (pure metadata: records nothing)."""
-    return list(arr.session.form(arr).tt.fields)  # type: ignore[attr-defined]
+    return list(_awkward_form("gak.fields", arr).tt.fields)
 
 
 def type_of(arr: Array) -> str:
