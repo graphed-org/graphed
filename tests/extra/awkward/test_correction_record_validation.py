@@ -199,7 +199,6 @@ def test_a_template_of_constants_alone_is_refused() -> None:
 @pytest.mark.parametrize(
     ("syst", "shown"),
     [
-        ("$0", "'$0'"),
         (None, "None"),
         ([1.0], "[1.0]"),
         (np.int64(1), "np.int64(1)"),

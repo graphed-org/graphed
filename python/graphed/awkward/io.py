@@ -41,6 +41,7 @@ from graphed.varied import member_of, refuse_container, union_labels
 from graphed.write import PartitionedSource
 
 from ._form_order import ordered_form
+from ._params import _awkward_form
 from ._read_list import _evaluation_columns, _evaluation_columns_union
 from ._varied_read import read_varied as read_varied
 from ._varied_write import (
@@ -872,6 +873,8 @@ def to_parquet(
     >>> ak.from_parquet(out).MET_pt.tolist()
     [55.0, 30.0]
     """
+    if isinstance(array, Array):
+        _awkward_form("to_parquet", array)
     if select is not None:
         return _write_varied(
             array,
