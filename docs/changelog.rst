@@ -455,6 +455,10 @@ Other changes
   ``-0.0`` as ``ak.nan_to_num`` does; the negative zero was dropped as the default and filled
   ``+0.0`` (#342).
 
+Also in this release: the frozen m26 JAX content-hash test builds its control from a function
+defined on other source lines, since jax 0.12.1 serializes a plain re-export to the same bytes
+and failed the control on every pull request (#224).
+
 0.0.11
 ------
 
