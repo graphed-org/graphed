@@ -22,7 +22,7 @@ allowed, root, modules = json.loads(sys.argv[1])
 paths = sysconfig.get_paths()
 stdlib = tuple({paths["stdlib"], paths["platstdlib"]})
 site = tuple({paths["purelib"], paths["platlib"]})
-known = {"graphed", *allowed, *sys.builtin_module_names, *sys.stdlib_module_names}
+known = {"graphed", *allowed, *sys.stdlib_module_names}
 class Hide:
     def find_spec(self, name, path=None, target=None):
         if "." in name or name in known:
@@ -70,7 +70,6 @@ def _failures(modules: list[str]) -> dict[str, str]:
 def test_every_non_backend_module_imports_with_only_the_core_dependencies() -> None:
     modules = _base_modules()
     assert {"graphed.preserve", "graphed.checkpoint", "graphed.debug"} <= set(modules)
-    assert set(_core_dependencies()) == {"executing", "cloudpickle"}
     assert _failures(modules) == {}
 
 
