@@ -7,8 +7,6 @@ import io
 from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
-
 from ...errors import GraphedTypeError
 from ...provenance import capture
 from ..errors import PreserveError
@@ -57,6 +55,7 @@ def load_pytorch(payload: bytes, params: Mapping[str, Any]) -> Any:
 
 def eval_pytorch(model: Any, params: Mapping[str, Any], inputs: list[Any]) -> Any:
     """Run the TorchScript model on ``inputs``, one value per event."""
+    import numpy as np
     import torch
 
     template = ML_RULES.parse(params, len(inputs))
