@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
+from importlib.metadata import requires
 from pathlib import Path
 
 import graphed
@@ -15,25 +15,27 @@ PACKAGE = Path(graphed.__file__).parent
 #: the array backends import their array library eagerly, by design
 BACKENDS = ("graphed.awkward", "graphed.numpy")
 
+#: hides every top-level module that is neither stdlib nor a core dependency, then imports
 _PROBE = """
 import importlib, importlib.machinery, json, sys, sysconfig
+allowed, root, modules = json.loads(sys.argv[1])
 paths = sysconfig.get_paths()
 stdlib = tuple({paths["stdlib"], paths["platstdlib"]})
 site = tuple({paths["purelib"], paths["platlib"]})
-allowed = {"graphed", *ALLOWED}
+known = {"graphed", *allowed, *sys.builtin_module_names, *sys.stdlib_module_names}
 class Hide:
     def find_spec(self, name, path=None, target=None):
-        if "." in name or name in allowed or name in sys.builtin_module_names:
+        if "." in name or name in known:
             return None
         spec = importlib.machinery.PathFinder.find_spec(name, path)
         origin = "" if spec is None else spec.origin or ""
-        if spec is None or (origin.startswith(stdlib) and not origin.startswith(site)):
-            return None
+        if origin.startswith(stdlib) and not origin.startswith(site):
+            return None  # stdlib internals such as _sysconfigdata_*
         raise ModuleNotFoundError(f"No module named {name!r} (hidden)", name=name)
 sys.meta_path.insert(0, Hide())
-sys.path.insert(0, ROOT)
+sys.path.insert(0, root)
 failed = {}
-for module in MODULES:
+for module in modules:
     try:
         importlib.import_module(module)
     except Exception as err:
@@ -43,8 +45,8 @@ print(json.dumps(failed))
 
 
 def _core_dependencies() -> list[str]:
-    pyproject = tomllib.loads((PACKAGE.parents[1] / "pyproject.toml").read_text())
-    names = (re.match(r"[A-Za-z0-9_.-]+", d) for d in pyproject["project"]["dependencies"])
+    core = [r for r in requires("graphed") or [] if "extra ==" not in r]
+    names = (re.match(r"[A-Za-z0-9_.-]+", r) for r in core)
     return [n.group(0).replace("-", "_").lower() for n in names if n]
 
 
@@ -57,12 +59,10 @@ def _base_modules() -> list[str]:
 
 
 def _failures(modules: list[str]) -> dict[str, str]:
-    probe = (
-        _PROBE.replace("ALLOWED", repr(_core_dependencies()))
-        .replace("ROOT", repr(str(PACKAGE.parent)))
-        .replace("MODULES", repr(modules))
+    argv = json.dumps([_core_dependencies(), str(PACKAGE.parent), modules])
+    out = subprocess.run(
+        [sys.executable, "-c", _PROBE, argv], capture_output=True, text=True, check=True
     )
-    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     result: dict[str, str] = json.loads(out.stdout.splitlines()[-1])
     return result
 
@@ -70,6 +70,7 @@ def _failures(modules: list[str]) -> dict[str, str]:
 def test_every_non_backend_module_imports_with_only_the_core_dependencies() -> None:
     modules = _base_modules()
     assert {"graphed.preserve", "graphed.checkpoint", "graphed.debug"} <= set(modules)
+    assert set(_core_dependencies()) == {"executing", "cloudpickle"}
     assert _failures(modules) == {}
 
 
