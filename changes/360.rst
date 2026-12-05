@@ -1,0 +1,6 @@
+.. under: 0.0.13 (unreleased)
+
+* ``import graphed.preserve`` works again on a plain ``pip install graphed``, without numpy; in
+  0.0.12 it failed with ``ModuleNotFoundError: No module named 'numpy'``. The PyTorch plugin now
+  imports numpy only when it runs a model, and every graphed module outside ``graphed.awkward`` and
+  ``graphed.numpy`` is tested to import with only the core dependencies installed (#360).
