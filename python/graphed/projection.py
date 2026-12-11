@@ -160,7 +160,9 @@ def read_columns(
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
     ``PartitionedSource.read_partition(partition, columns, ...)`` (``None`` reads the source's full
     selection). The dask-awkward ``necessary_columns`` analogue for graphed plans;
-    backend-agnostic, using only the generic ``session.walk`` graph traversal.
+    backend-agnostic, using the generic ``session.walk`` graph traversal and, when the backend has
+    one, its ``attribute_kind`` hook: a ``field`` op it does not classify as a column (a behavior
+    property) also returns ``None``.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the
     ``None`` a conservative member reports dominates it.
@@ -194,9 +196,13 @@ def read_columns(
 
         kind_of = getattr(array.session.backend, "attribute_kind", None)
 
-        def is_property(field: str) -> bool:
-            form = array.session.form_of(source_nid)
-            return kind_of is not None and bool(kind_of(form, field) == "property")
+        def is_column(field: str) -> bool:
+            if kind_of is None:
+                return True
+            try:
+                return bool(kind_of(array.session.form_of(source_nid), field) == "field")
+            except AttributeError:  # a behavior __getattr__ resolves it only at run time
+                return False
 
         def on_op(
             _nid: int, name: str, ins: list[object], params: Mapping[str, ParamValue]
@@ -204,7 +210,7 @@ def read_columns(
             nonlocal conservative
             if reads_source(ins):
                 # a behavior property on the record is not a column, and may read any of them
-                if name == "field" and is_property(str(params["field"])):
+                if name == "field" and not is_column(str(params["field"])):
                     conservative = True
                 elif name == "field":
                     needed.add(str(params["field"]))

@@ -23,6 +23,11 @@ class _Event(ak.Array):  # type: ignore[misc]
     def checked(self) -> Any:
         return self.a * (2 if "b" in self.fields else 1)
 
+    def __getattr__(self, name: str) -> Any:
+        if name == "tripled":
+            return self.a * 3
+        return super().__getattr__(name)
+
 
 _BEHAVIOR: Any = {("*", "Event"): _Event}
 _RAW = ak.with_name(ak.Array({"a": np.arange(4.0), "b": np.arange(4.0) + 10}), "Event")
@@ -36,7 +41,7 @@ def events(tmp_path: Path) -> Any:
     return from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
 
 
-@pytest.mark.parametrize("name", ["doubled", "checked"])
+@pytest.mark.parametrize("name", ["doubled", "checked", "tripled"])
 def test_a_source_property_reads_every_column(events: Any, name: str, tmp_path: Path) -> None:
     out = getattr(events, name)
     assert graphed.read_columns(out, events.node_id) is None
