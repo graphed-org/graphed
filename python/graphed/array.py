@@ -298,6 +298,11 @@ def _clip(text: str) -> str:
     return text if len(text) <= _REPR_WIDTH else f"{text[: _REPR_WIDTH - 3]}..."
 
 
+def _source_names(session: Session, nids: Iterable[int]) -> str:
+    """Return the names of sources ``nids``, quoted, sorted and comma-separated."""
+    return ", ".join(map(repr, sorted(map(session.source_name, nids))))
+
+
 #: the one rule: nothing evaluates implicitly, and every conversion names the two explicit choices
 NEEDS_VALUES = (
     "needs values, and a deferred array has none until it runs: evaluate it with "
@@ -838,10 +843,16 @@ class Array(Deferred):
         return _repartition(self, n=n, target_bytes=target_bytes)
 
     def __repr__(self) -> str:
-        """Show this array's type and the sources it reads; nothing is read or recorded."""
+        """Show this array's type and the sources it reads; nothing is recorded.
+
+        With its Session's :attr:`~graphed.Session.preview` on, a line of its first rows follows.
+        """
+        look = self._session._preview
+        return self._type_text() if look is None else look.show(self)
+
+    def _type_text(self) -> str:
         session = self._session
-        sources = sorted(map(session.source_name, session.reachable_sources(self._node_id)))
-        shown = ", ".join(map(repr, sources))
+        shown = _source_names(session, session.reachable_sources(self._node_id))
         return f"graphed.Array<{_clip(session.form(self).describe())}, from {_clip(shown)}>"
 
     def __dir__(self) -> list[str]:
