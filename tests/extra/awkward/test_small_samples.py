@@ -634,3 +634,29 @@ def test_head_of_rows_past_a_reduction_still_shortens_them() -> None:
     per_row = gak.sum(x, axis=1)
     assert ak.to_list(graphed.head(x[0], 1)) == [1.0]
     assert ak.to_list(graphed.head(per_row - gak.mean(per_row), 2)) == [1.0, -2.0]
+
+
+_LOOKS = {
+    "graphed.head": lambda a: graphed.head(a, 2),
+    "gak.head": lambda a: gak.head(a, 2),
+    "gak.sample": lambda a: gak.sample(a, factor=2),
+}
+_PATHS = {
+    "before a boundary": lambda x: x * 2,
+    "past a boundary": lambda x: x - gak.mean(x, axis=0),
+    "a scalar": lambda x: gak.sum(x, axis=None),
+}
+
+
+def _recording(path: Any, look: Any) -> tuple[int, int]:
+    x = from_awkward("x", ak.Array([1.0, 2.0, 3.0, 4.0]), session=Session(AwkwardBackend()))
+    value = path(x)
+    if look is not None:
+        look(value)
+    return x.session.node_count(), (value + 7.0).node_id
+
+
+@pytest.mark.parametrize("path", _PATHS.values(), ids=_PATHS)
+@pytest.mark.parametrize("look", _LOOKS.values(), ids=_LOOKS)
+def test_a_look_records_nothing_in_the_session(look: Any, path: Any) -> None:
+    assert _recording(path, look) == _recording(path, None)

@@ -1,0 +1,6 @@
+.. under: 0.0.13 (unreleased)
+
+* Looking at an array with ``graphed.head`` or ``gak.sample`` no longer changes what the Session
+  has recorded. In 0.0.12 ``graphed.head`` of a value downstream of a reduction, and
+  ``gak.sample`` of any array, added a node on every call, so every node recorded afterwards got
+  a different id. The values they return are unchanged (#366).

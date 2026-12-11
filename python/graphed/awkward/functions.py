@@ -960,10 +960,11 @@ def head(arr: Array, n: int = 5) -> object:
 
 def sample(arr: Array, *, factor: int) -> object:
     """EAGER peek at every ``factor``-th row; a scalar has none, so it is returned whole."""
+    range(0)[::factor]  # refuse a bad factor as the row slice would, before evaluating
+    value: Any = arr.session.materialize(arr)
     if getattr(arr.session.form(arr), "ndim", None) == 0:
-        range(0)[::factor]  # refuse a bad factor as the row slice would
-        return arr.session.materialize(arr)
-    return arr.session.materialize(arr[::factor])
+        return value
+    return value[::factor]  # slicing the value records nothing
 
 
 def _ak_only_keywords(name: str, signature: inspect.Signature) -> list[inspect.Parameter]:

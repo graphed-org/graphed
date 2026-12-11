@@ -728,7 +728,7 @@ def head(array: Array, n: int = 5) -> Any:
     if getattr(session.form(array), "ndim", None) == 0:  # a scalar has no rows to shorten
         return materialize(array)
     if array.node_id in _past_boundary(session._reached([array])):
-        return materialize(array[:n])
+        return _first(materialize(array), n)[0]  # slicing the value records nothing
     # a round costs per op, not per entry, so the first reads a few tens of entries
     entries = max(n, _HEAD_FIRST_ENTRIES) if n else 1
     first = n > 0
