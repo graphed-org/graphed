@@ -149,18 +149,19 @@ def read_columns(
     ``read_columns(x)`` takes one array or a list and answers ``{source_name: columns}`` for every
     source they read; ``read_columns(arrays, source_nid)`` answers for that one source.
 
-    The read is SYNTACTIC — every field accessed on the source across ``arrays`` via a
-    ``field``/``fields`` op, sorted. Returns ``None`` (meaning "read every column") when any graph
-    consumes the whole source record — a non-field op applied directly to the source, or a bare
-    source read — which a column-level read cannot narrow. Walks *through* External nodes (a
-    histogram fill, an ONNX/correctionlib op): they read their declared array inputs, never extra
-    source columns, so projection flows to those inputs.
+    The answer is always a superset of the columns evaluation reads. It is SYNTACTIC where that
+    narrows — every field accessed on the source across ``arrays`` via a ``field``/``fields`` op,
+    sorted. A graph that consumes the whole source record instead (a mask, slice, zip or join of
+    the record, a bare source read) is answered by the backend's own report through its optional
+    ``read_fields(arrays, source_nid)`` hook, once for all such graphs; ``None`` (meaning "read
+    every column") when the backend has no hook or its report needs every column. Walks *through*
+    External nodes (a histogram fill, an ONNX/correctionlib op): they read their declared array
+    inputs, never extra source columns, so projection flows to those inputs.
 
     This is the read set the compiled-IR *evaluation* needs — every field the IR replays must exist
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
     ``PartitionedSource.read_partition(partition, columns, ...)`` (``None`` reads the source's full
-    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans;
-    backend-agnostic, using only the generic ``session.walk`` graph traversal.
+    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the
     ``None`` a conservative member reports dominates it.
@@ -170,11 +171,15 @@ def read_columns(
     members = [member for output in outputs for member in universes_of(output)]
     if source_nid is None:
         # a name can repeat across Sessions or source params, so one key may be several sources
-        by_name: dict[str, list[tuple[str, ...] | None]] = {}
+        # one call per source, so the backend's read_fields report runs once for all its readers
+        readers: dict[tuple[int, int], list[Array]] = {}
         for member in members:
-            session = member.session
-            for nid in sorted(session.reachable_sources(member.node_id)):
-                by_name.setdefault(session.source_name(nid), []).append(read_columns(member, nid))
+            for nid in sorted(member.session.reachable_sources(member.node_id)):
+                readers.setdefault((id(member.session), nid), []).append(member)
+        by_name: dict[str, list[tuple[str, ...] | None]] = {}
+        for (_, nid), group in readers.items():
+            name = group[0].session.source_name(nid)
+            by_name.setdefault(name, []).append(read_columns(group, nid))
         return {name: _union(reads) for name, reads in by_name.items()}
 
     sentinel = object()
@@ -225,10 +230,13 @@ def read_columns(
 
     # PER graph, so a conservative one dominates the union rather than being masked by a sibling
     # that happens to narrow: reading a subset for one output still reads the whole record.
-    return _union(
-        [
-            one(member)
-            for member in members
-            if source_nid in member.session.reachable_sources(member.node_id)
-        ]
-    )
+    reading = [m for m in members if source_nid in m.session.reachable_sources(m.node_id)]
+    answers = [one(member) for member in reading]
+    for session in {id(m.session): m.session for m in reading}.values():
+        refine = getattr(session.backend, "read_fields", None)
+        at = [i for i, m in enumerate(reading) if answers[i] is None and m.session is session]
+        if at and callable(refine):  # one backend report for every graph syntax gave up on
+            refined = refine([reading[i] for i in at], source_nid)
+            for i in at:
+                answers[i] = refined
+    return _union(answers)

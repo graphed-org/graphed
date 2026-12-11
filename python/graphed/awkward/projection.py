@@ -48,8 +48,8 @@ from graphed.session import CheckedExternal
 from graphed.systematics.by_label import _reach
 from graphed.systematics.varied import expanding
 
+from . import backend as _backend  # module-qualified: backend imports this module back
 from ._form_order import ordered_form
-from .backend import AwkwardForm
 
 _STRUCTURAL = ("is_list", "is_regular", "is_option", "is_indexed")
 
@@ -214,7 +214,7 @@ class _Summaries:
             ins.update(
                 (nid, session._inputs_of(nid)[:1])
                 for nid in externals
-                if not isinstance(session._forms[nid], AwkwardForm)
+                if not isinstance(session._forms[nid], _backend.AwkwardForm)
             )
             traced = {
                 nid: isinstance(getattr(session._forms[nid], "tt", None), _TRACED)
@@ -362,20 +362,30 @@ def _ids(keys: Iterable[str], rebuilt: Mapping[str, int]) -> np.ndarray:
     return out
 
 
-def _reporting(session: Session, nid: int, key: str) -> tuple[ak.Array, object, object]:
-    """Return a reporting typetracer of node ``nid``'s form, its buffers keyed by ``key``."""
-    form = session.form_of(nid).tt.layout.form_with_key(form_key=key)  # type: ignore[attr-defined]
+def _reporting(
+    session: Session, nid: int, key: str, columns: Sequence[str] | None = None
+) -> tuple[ak.Array, object, object]:
+    """Return a reporting typetracer of node ``nid``'s form, its buffers keyed by ``key``.
+
+    ``columns`` narrows the form to those column paths.
+    """
+    layout: Any = session.form_of(nid).tt.layout  # type: ignore[attr-defined]
+    if columns is not None:
+        narrowed = layout.form.select_columns(list(columns))
+        layout = ak.typetracer.typetracer_from_form(narrowed, highlevel=False)
+    form = layout.form_with_key(form_key=key)
     layout, report = ak.typetracer.typetracer_with_report(form, highlevel=False)
     return ak.Array(layout), report, form
 
 
 def _sources(
-    session: Session,
+    session: Session, narrowed: Mapping[int, Sequence[str]] | None = None
 ) -> tuple[dict[int, tuple[object, object, str]], dict[int, ak.Array]]:
     reports: dict[int, tuple[object, object, str]] = {}
     tracers: dict[int, ak.Array] = {}
     for nid in session.source_ids():
-        tracers[nid], report, form = _reporting(session, nid, f"s{nid}-n{{id}}")
+        columns = (narrowed or {}).get(nid)
+        tracers[nid], report, form = _reporting(session, nid, f"s{nid}-n{{id}}", columns)
         reports[nid] = (report, form, session.source_name(nid))
     return reports, tracers
 
@@ -396,12 +406,19 @@ def _replay(
 
 
 def _walked(
-    arrays: Sequence[Array], on_fail: str, *, summarize: bool
+    arrays: Sequence[Array],
+    on_fail: str,
+    *,
+    summarize: bool,
+    narrowed: Mapping[int, Sequence[str]] | None = None,
 ) -> tuple[dict[int, tuple[object, object, str]], bool]:
-    """`_replay`; ``summarize=False`` evaluates every node, the result summaries must equal."""
+    """`_replay`; ``summarize=False`` evaluates every node, the result summaries must equal.
+
+    ``narrowed`` maps a source node id to the only columns its tracer holds.
+    """
     session = arrays[0].session
     backend = session.backend
-    reports, tracers = _sources(session)
+    reports, tracers = _sources(session, narrowed)
     summaries = _Summaries.plan(session, arrays, reports, tracers) if summarize else None
     conservative = False
 
@@ -426,7 +443,7 @@ def _walked(
         # input. `eval_stage` re-wraps every operand with the backend's behavior, so the bare
         # typetracer is enough — a behavior property on the External's output still resolves.
         form = session.form_of(nid)
-        return form.tt if isinstance(form, AwkwardForm) else inputs[0]
+        return form.tt if isinstance(form, _backend.AwkwardForm) else inputs[0]
 
     memo: dict[int, object] = {}  # one memo, so a sub-DAG the outputs share is replayed once
     readers = _readers(session, [a for a in arrays if a.session is session])
@@ -525,6 +542,84 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     if path is not None and not (conservative and on_fail == "warn"):
         _keep(path, {name: dict(needs) for name, needs in result.read_buffers.items()})
     return result
+
+
+def _behaved_records(form: Any, behaved: set[str]) -> Iterator[set[str]]:
+    """Yield the fields of each record at any depth of ``form`` whose name has a behavior."""
+    if isinstance(form, ak.forms.RecordForm) and form.parameters.get("__record__") in behaved:
+        yield set(form.fields)
+    for content in getattr(form, "contents", None) or [getattr(form, "content", None)]:
+        if content is not None:
+            yield from _behaved_records(content, behaved)
+
+
+def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
+    """Return every field name the arrays' graphs access.
+
+    ``None`` when a value in them holds a behaved record with fields of ``top``: behavior code on
+    it can test which of them are present without reading any.
+    """
+    session = arrays[0].session
+    backend: Any = session.backend
+    keys = [*ak.behavior, *(backend._behavior or {})]
+    behaved = {k for key in keys for k in (key if isinstance(key, tuple) else (key,))}
+    names: set[str] = set()
+    seen: list[int] = []
+
+    def on_op(nid: int, name: str, _ins: list[object], params: Mapping[str, Any]) -> object:
+        if name == "field":
+            names.add(str(params["field"]))
+        elif name == "fields":
+            names.update(f for f in str(params["fields"]).split(",") if f)
+        seen.append(nid)
+        return None
+
+    def on_node(nid: int, *_: object) -> object:
+        seen.append(nid)
+        return None
+
+    memo: dict[int, object] = {}
+    for array in arrays:
+        session.walk(array, source=on_node, op=on_op, external=on_node, memo=memo)
+    for nid in seen:
+        tt = getattr(session.form_of(nid), "tt", None)
+        layout = getattr(tt, "layout", None)
+        form = getattr(getattr(layout, "array", layout), "form", None)
+        if any(fields & top for fields in _behaved_records(form, behaved)):
+            return None
+    return names
+
+
+def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
+    """Return the top-level fields of one source that ``arrays`` read, ``None`` for all of them.
+
+    The fields the typetracer touches, plus every source field a recorded access names, kept only
+    when the graphs replay on a source holding just those fields (`replays_on`).
+    """
+    session = arrays[0].session
+    form = session.form_of(source_nid)
+    assert isinstance(form, _backend.AwkwardForm)  # this backend recorded the source
+    fields = set(form.tt.fields)
+    named = _named_fields(arrays, fields)
+    if named is None:
+        return None
+    needs = project_buffers_many(arrays, on_fail="pass").buffers_for(
+        session.source_name(source_nid)
+    )
+    touched = {f for f in fields if any(p == f or p.startswith(f + ".") for p in needs)}
+    read = (touched | named) & fields
+    if not read or read == fields or not replays_on(arrays, source_nid, sorted(read)):
+        return None
+    return tuple(sorted(read))
+
+
+def replays_on(arrays: Sequence[Array], source_nid: int, columns: Sequence[str]) -> bool:
+    """Return whether each node of the arrays' graphs evaluates on a source of only ``columns``."""
+    try:
+        _walked(arrays, "pass", summarize=False, narrowed={source_nid: columns})
+    except Exception:  # an op the narrowed source cannot satisfy: the read list must widen
+        return False
+    return True
 
 
 _KEPT_ENV = "GRAPHED_PROJECTION_CACHE"

@@ -36,6 +36,7 @@ from graphed.shuffle import join_blocks
 
 from . import functions as gak
 from . import join, payloads, shuffle
+from . import projection as _projection
 from ._form_order import ordered_form
 from ._ops import _BINARY, _INTROSPECT_EAGER, _ak_own, _listed_names, _no_field, apply
 from .array import AwkwardArray
@@ -834,6 +835,10 @@ class AwkwardBackend:
                 "it there"
             )
         return getattr(form.tt, name)
+
+    def read_fields(self, arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
+        """Narrow a read list :func:`graphed.read_columns` gave up on; ``None`` is every field."""
+        return _projection.read_fields(arrays, source_nid)
 
     def method_outputs(
         self, forms: Sequence[AwkwardForm], params: Mapping[str, object]
