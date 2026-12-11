@@ -32,9 +32,12 @@ def _syntactic_fields(array: Any, source_node_id: int) -> set[str] | None:
             for x in ins
         )
 
+    columns = set(array.session.form_of(source_node_id).tt.fields)
+
     def on_op(_nid: int, name: str, ins: list[object], params: Any) -> object:
         if touches_source(ins):
-            if name == "field":
+            # any other name is a behavior property, which may read every column
+            if name == "field" and str(params["field"]) in columns:
                 found.add(str(params["field"]))
             elif name == "fields":
                 found.update(f for f in str(params["fields"]).split(",") if f)

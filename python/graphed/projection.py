@@ -192,12 +192,25 @@ def read_columns(
                 for x in ins
             )
 
+        kind_of = getattr(array.session.backend, "attribute_kind", None)
+
+        def is_property(field: str) -> bool:
+            if kind_of is None:
+                return False
+            try:
+                return bool(kind_of(array.session.form_of(source_nid), field) == "property")
+            except AttributeError:  # an unresolved name is left to fail at evaluation
+                return False
+
         def on_op(
             _nid: int, name: str, ins: list[object], params: Mapping[str, ParamValue]
         ) -> object:
             nonlocal conservative
             if reads_source(ins):
-                if name == "field":
+                # a behavior property on the record is not a column, and may read any of them
+                if name == "field" and is_property(str(params["field"])):
+                    conservative = True
+                elif name == "field":
                     needed.add(str(params["field"]))
                 elif name == "fields":
                     needed.update(f for f in str(params["fields"]).split(",") if f)
