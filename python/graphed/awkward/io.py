@@ -35,7 +35,6 @@ from graphed.core import Partition
 from graphed.core.execution import Plan, SequentialRunner, WorkerResources
 from graphed.errors import GraphedError
 from graphed.execute import CompiledGraph, refuse_chunk_partials, resolved_partition
-from graphed.projection import BufferNeed
 from graphed.services import bind_externals
 from graphed.session import reader
 from graphed.varied import member_of, refuse_container, union_labels
@@ -130,8 +129,9 @@ class _DatasetLoader:
     def read_partition(
         self, partition: Partition, columns: Sequence[str] | None, resources: Any
     ) -> ak.Array:
-        # every leaf is the full selection, read as such: a column name may not survive as a path
-        if not columns or set(columns) >= set(self.form.columns()):
+        # every leaf is the full selection, read as such: a column name may not survive as a path;
+        # a field name that is not literal as a parquet column makes its source read whole
+        if not columns or set(columns) >= set(self.form.columns()) or _ambiguous(self.form):
             return read_parquet_partition(partition, self.columns or None)
         return _read_on_touch(partition, columns, self.form)
 
@@ -143,21 +143,12 @@ class _DatasetLoader:
         """
         session = outputs[0].session
         nid = next(n for n, data in session.sources().items() if data is self)
-        needs = project_buffers_many(list(outputs), on_fail="pass").buffers_for(
-            session.source_name(nid)
-        )
+        proj, name = project_buffers_many(list(outputs), on_fail="pass"), session.source_name(nid)
         leaves = sorted(self.form.columns())
-        under: dict[str, list[str]] = {}
-        for c in leaves:
-            parts = c.split(".")
-            for i in range(1, len(parts) + 1):
-                under.setdefault(".".join(parts[:i]), []).append(c)
-        read = {
-            c for p, need in needs.items() if need is BufferNeed.DATA for c in under.get(p, ())
-        }
-        for p, need in needs.items():
-            if need is BufferNeed.OFFSETS and under.get(p) and not read.intersection(under[p]):
-                read.add(under[p][0])
+        read = {c for p in proj.columns_for(name) for c in _under(p, leaves)}
+        for p in proj.offsets_only_for(name):
+            if (under := _under(p, leaves)) and not read.intersection(under):
+                read.add(under[0])
         return tuple(sorted(read)) or tuple(leaves[:1])  # a length alone still reads one leaf
 
     def num_entries(self, partition: Partition) -> int:
@@ -221,7 +212,7 @@ def from_parquet(
     loader = _DatasetLoader(
         paths,
         tuple(columns) if columns else None,
-        _path_keyed(form.tt.layout.form),
+        form.tt.layout.form_with_key_path(),
         steps_per_file,
         open_files,
     )
@@ -240,36 +231,18 @@ def _is_leaf(form: Any) -> bool:
     return not form.is_record and not hasattr(form, "content")
 
 
-def _path_keyed(form: Any, path: str = "", depth: int = 0) -> Any:
-    """``form`` keyed by column path, so any field subset of it carries the same keys."""
-    key = f"{path}#{depth}"
+def _ambiguous(form: Any) -> bool:
+    """Whether a field name is a path or a pattern in ``ak.from_parquet``'s column language."""
     if form.is_record:
-        contents = [
-            _path_keyed(c, f"{path}.{f}" if path else f)
+        return any(
+            any(ch in f for ch in ".[*?") or _ambiguous(c)
             for f, c in zip(form.fields, form.contents, strict=True)
-        ]
-        return form.copy(contents=contents, form_key=key)
-    if _is_leaf(form):
-        return form.copy(form_key=key)
-    return form.copy(content=_path_keyed(form.content, path, depth + 1), form_key=key)
+        )
+    return not _is_leaf(form) and _ambiguous(form.content)
 
 
 def _under(path: str, columns: Sequence[str]) -> list[str]:
     return [c for c in columns if not path or c == path or c.startswith(path + ".")]
-
-
-def _kept(form: Any, columns: Sequence[str], path: str = "") -> Any:
-    """``form`` with only the record fields on the way to ``columns``."""
-    if form.is_record:
-        kept = [
-            (f, c, f"{path}.{f}" if path else f)
-            for f, c in zip(form.fields, form.contents, strict=True)
-            if _under(f"{path}.{f}" if path else f, columns)
-        ]
-        return form.copy(
-            fields=[f for f, _, _ in kept], contents=[_kept(c, columns, p) for _, c, p in kept]
-        )
-    return form if _is_leaf(form) else form.copy(content=_kept(form.content, columns, path))
 
 
 def _byte_masked(form: Any) -> Any:
@@ -324,31 +297,35 @@ def _as_form(layout: Any, form: Any) -> Any:
     )
 
 
-def _buffers(layout: Any, form: Any, out: dict[str, Any]) -> dict[str, Any]:
-    """Each buffer of ``layout`` under the key ``ak.from_buffers`` gives it in ``form``."""
-    for name, index in (("mask", "mask"), ("offsets", "offsets"), ("index", "index")):
-        if hasattr(layout, index) and f"{form.form_key}-{name}" in form.expected_from_buffers():
-            out[f"{form.form_key}-{name}"] = np.asarray(getattr(layout, index).data)
+def _buffers(layout: Any, form: Any, dtypes: dict[str, Any], out: dict[str, Any]) -> Any:
+    """Each buffer of ``layout`` under the key, and as the dtype, ``ak.from_buffers`` gives it."""
+    for name in ("mask", "offsets", "index"):
+        if (key := f"{form.form_key}-{name}") in dtypes:
+            out[key] = np.asarray(getattr(layout, name).data).astype(dtypes[key], copy=False)
     if form.is_numpy:
-        out[f"{form.form_key}-data"] = np.asarray(layout.data)
+        key = f"{form.form_key}-data"
+        out[key] = np.asarray(layout.data).astype(dtypes[key], copy=False)
     elif form.is_record:
         for f in form.fields:
-            _buffers(layout.content(f), form.content(f), out)
+            _buffers(layout.content(f), form.content(f), dtypes, out)
     elif not _is_leaf(form):
-        _buffers(layout.content, form.content, out)
+        _buffers(layout.content, form.content, dtypes, out)
     return out
 
 
-def _carriers(form: Any, columns: Sequence[str], path: str = "") -> dict[str, str]:
-    """Each buffer key of ``form`` -> the first of ``columns`` under its node, which reads it."""
-    first = min(_under(path, columns))
-    out = {k: first for k in form.expected_from_buffers() if k.startswith(f"{form.form_key}-")}
+def _carriers(form: Any, dtypes: dict[str, Any], out: dict[str, str], path: str = "") -> str:
+    """Map each buffer key of ``form`` to the first leaf under its node, which reads it."""
     if form.is_record:
-        for f, c in zip(form.fields, form.contents, strict=True):
-            out.update(_carriers(c, columns, f"{path}.{f}" if path else f))
-    elif not _is_leaf(form):
-        out.update(_carriers(form.content, columns, path))
-    return out
+        first = min(
+            _carriers(c, dtypes, out, f"{path}.{f}" if path else f)
+            for f, c in zip(form.fields, form.contents, strict=True)
+        )
+    else:
+        first = path if _is_leaf(form) else _carriers(form.content, dtypes, out, path)
+    for name in ("mask", "offsets", "index", "data"):
+        if (key := f"{form.form_key}-{name}") in dtypes:
+            out[key] = first
+    return first
 
 
 def _read_on_touch(partition: Partition, columns: Sequence[str], recorded: Any) -> ak.Array:
@@ -358,28 +335,23 @@ def _read_on_touch(partition: Partition, columns: Sequence[str], recorded: Any) 
     """
     form = _chunk_form(recorded, columns)
     dtypes = form.expected_from_buffers()
+    carriers: dict[str, str] = {}
+    _carriers(form, dtypes, carriers)
+
+    def buffers(names: Sequence[str]) -> tuple[ak.Array, dict[str, Any]]:
+        read = read_parquet_partition(partition, names)
+        kept = form.select_columns([n.split(".") for n in names])
+        return read, _buffers(_as_form(read.layout, kept), kept, dtypes, {})
 
     @functools.cache
     def column(name: str) -> dict[str, Any]:
-        kept = _kept(form, [name])
-        return _buffers(_as_form(read_parquet_partition(partition, [name]).layout, kept), kept, {})
+        return {k: v for k, v in buffers([name])[1].items() if carriers[k] == name}
 
-    read = read_parquet_partition(partition, columns)
-    kept = _kept(form, columns)
-    container: dict[str, Any] = _buffers(_as_form(read.layout, kept), kept, {})
-    for key, name in _carriers(form, recorded.columns()).items():
-        if key not in container:
-            container[key] = functools.partial(lambda n, k: column(n)[k], name, key)
-    container = {
-        k: v.astype(dtypes[k], copy=False) if isinstance(v, np.ndarray) else _cast(v, dtypes[k])
-        for k, v in container.items()
-    }
+    read, container = buffers(columns)
+    for key, name in carriers.items():
+        container.setdefault(key, lambda n=name, k=key: column(n)[k])
     layout = ak.from_buffers(form, len(read), container, highlevel=False)
     return ak.Array(layout, behavior=read.behavior, attrs=read.attrs)
-
-
-def _cast(read: Callable[[], Any], dtype: Any) -> Callable[[], Any]:
-    return lambda: read().astype(dtype, copy=False)
 
 
 def read_parquet_partition(partition: Partition, columns: Sequence[str] | None = None) -> ak.Array:

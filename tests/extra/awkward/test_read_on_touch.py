@@ -206,6 +206,22 @@ def test_a_dictionary_and_a_fixed_size_column_read_narrowed_and_on_touch(
     assert reads == [("r",), ("c",)]
 
 
+def test_a_dotted_field_name_is_not_a_nested_path(tmp_path: Path) -> None:
+    table = pa.table(
+        {"a.b": [1, 2, 3], "a": [{"b": 5}, {"b": 6}, {"b": 7}], "z": [0, 1, 1], "w": [0, 0, 0]}
+    )
+    pq.write_table(table, tmp_path / "d.parquet")
+    events = from_parquet("e", str(tmp_path / "d.parquet"), session=Session(AwkwardBackend()))
+    assert graphed.materialize(events[events.z > 0]["a.b"]).tolist() == [2, 3]
+    assert graphed.materialize(events[events.z > 0].a.b).tolist() == [6, 7]
+
+
+def test_a_bracketed_field_name_is_not_a_pattern(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"a[0]": [1, 2, 3], "w": [0, 0, 0]}), tmp_path / "g.parquet")
+    events = from_parquet("e", str(tmp_path / "g.parquet"), session=Session(AwkwardBackend()))
+    assert graphed.materialize(events["a[0]"]).tolist() == [1, 2, 3]
+
+
 @pytest.mark.parametrize("files", [False], ids=["required"], indirect=True)
 def test_a_chunk_with_unread_columns_is_sized_as_read_in_full(files: list[str]) -> None:
     full = _chunk(files, ())

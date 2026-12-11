@@ -44,6 +44,10 @@ def test_a_placeholder_crosses_the_wire_as_a_placeholder() -> None:
         ak.to_list(back.junk)
 
 
+def test_a_placeholder_is_sized_as_nothing() -> None:
+    assert shuffle.estimated_bytes(_chunk()) == np.arange(4.0).nbytes
+
+
 def _floats(values: Any) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 

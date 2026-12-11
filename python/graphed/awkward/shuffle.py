@@ -183,8 +183,11 @@ def slice_rows(block: ak.Array, start: int, stop: int) -> ak.Array:
 def estimated_bytes(block_or_form: object) -> int:
     """Measured buffer bytes (NOT entry count — jagged bytes are not a function of #rows)."""
     if isinstance(block_or_form, ak.Array):
-        # a block crosses the wire whole, so its unread columns count
-        block_or_form = ak.materialize(block_or_form)
+        if isinstance(nbytes := block_or_form.layout.nbytes, int):
+            return nbytes
+        # an unknown length: read the on-touch columns `to_wire` ships; a placeholder crosses empty
+        buffers = ak.to_buffers(block_or_form)[2].values()
+        return sum(np.asarray(b).nbytes for b in buffers if not _is_placeholder(b))
     return int(getattr(block_or_form, "nbytes", 0))
 
 
