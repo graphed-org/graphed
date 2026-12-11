@@ -1,0 +1,5 @@
+.. under: 0.0.13 (unreleased)
+
+* A behavior property read straight off a source, such as ``events.weight`` computed from other
+  fields, now reads every column; before, the read asked for a column named after the property,
+  which does not exist, and materializing or writing it failed or gave wrong values (#371).
