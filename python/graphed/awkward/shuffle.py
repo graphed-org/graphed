@@ -186,12 +186,12 @@ def estimated_bytes(block_or_form: object) -> int:
 
 
 def to_wire(block: ak.Array) -> bytes:
-    """Serialize deterministically via ``ak.to_buffers`` (form + raw buffers).
+    """Serialize deterministically via ``ak.to_buffers``: the form, read buffers, and placeholders.
 
-    The bytes are content-addressed.
+    An unread buffer crosses as its placeholder, so the receiver still holds the full form.
     """
     form, length, container = ak.to_buffers(block)
-    packed = {k: np.asarray(v) for k, v in container.items()}
+    packed = {k: v if _is_placeholder(v) else np.asarray(v) for k, v in container.items()}
     return pickle.dumps((ordered_form(form).to_dict(), int(length), packed), protocol=5)
 
 

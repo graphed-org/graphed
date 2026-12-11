@@ -1,0 +1,5 @@
+.. under: 0.0.13 (unreleased)
+
+* ``repartition`` of an ``uproot.graphed`` source no longer fails with ``RuntimeError:
+  PlaceholderArray ... should never have been encountered``; an exchange now carries the columns a
+  chunk did not read as placeholders (#378).
