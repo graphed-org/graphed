@@ -149,12 +149,14 @@ def read_columns(
     ``read_columns(x)`` takes one array or a list and answers ``{source_name: columns}`` for every
     source they read; ``read_columns(arrays, source_nid)`` answers for that one source.
 
-    The read is SYNTACTIC — every field accessed on the source across ``arrays`` via a
-    ``field``/``fields`` op, sorted. Returns ``None`` (meaning "read every column") when any graph
-    consumes the whole source record — a non-field op applied directly to the source, or a bare
-    source read — which a column-level read cannot narrow. Walks *through* External nodes (a
-    histogram fill, an ONNX/correctionlib op): they read their declared array inputs, never extra
-    source columns, so projection flows to those inputs.
+    The answer is always a superset of the columns evaluation reads. It is SYNTACTIC where that
+    narrows — every field accessed on the source across ``arrays`` via a ``field``/``fields`` op,
+    sorted. A graph that consumes the whole source record instead (a mask, slice, zip or join of
+    the record, a bare source read) is answered by the backend's own report through its optional
+    ``read_fields(arrays, source_nid)`` hook, once for all such graphs; ``None`` (meaning "read
+    every column") when the backend has no hook or its report needs every column. Walks *through*
+    External nodes (a histogram fill, an ONNX/correctionlib op): they read their declared array
+    inputs, never extra source columns, so projection flows to those inputs.
 
     This is the read set the compiled-IR *evaluation* needs — every field the IR replays must exist
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
@@ -225,10 +227,13 @@ def read_columns(
 
     # PER graph, so a conservative one dominates the union rather than being masked by a sibling
     # that happens to narrow: reading a subset for one output still reads the whole record.
-    return _union(
-        [
-            one(member)
-            for member in members
-            if source_nid in member.session.reachable_sources(member.node_id)
-        ]
-    )
+    reading = [m for m in members if source_nid in m.session.reachable_sources(m.node_id)]
+    answers = [one(member) for member in reading]
+    for session in {id(m.session): m.session for m in reading}.values():
+        refine = getattr(session.backend, "read_fields", None)
+        at = [i for i, m in enumerate(reading) if answers[i] is None and m.session is session]
+        if at and callable(refine):  # one backend report for every graph syntax gave up on
+            refined = refine([reading[i] for i in at], source_nid)
+            for i in at:
+                answers[i] = refined
+    return _union(answers)

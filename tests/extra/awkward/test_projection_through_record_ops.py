@@ -1,0 +1,120 @@
+"""A field taken after an op on the whole record reads only the columns it needs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import awkward as ak
+import numpy as np
+import pytest
+
+import graphed
+from graphed.awkward import AwkwardBackend, from_awkward, from_parquet, gak
+from graphed.core.execution import SequentialRunner
+from graphed.session import Session
+
+_RAW = ak.Array(
+    {
+        "run": np.arange(6),
+        "MET_pt": np.arange(6.0) * 10,
+        "Jet": [[{"pt": 40.0 + i, "eta": 0.1 * i}] * (i % 3) for i in range(6)],
+        "junk": np.arange(6.0),
+    }
+)
+
+_NARROWED = {
+    "a mask": (lambda e: e[e.MET_pt > 15].Jet.pt, ("Jet", "MET_pt")),
+    "a slice": (lambda e: e[1:4].Jet.pt, ("Jet",)),
+    "an index": (lambda e: e[4].Jet.pt, ("Jet",)),
+    "gak.mask": (lambda e: gak.mask(e, e.MET_pt > 15).Jet.pt, ("Jet", "MET_pt")),
+    "a zip": (lambda e: gak.zip({"ev": e, "w": e.run}, depth_limit=1).ev.Jet.pt, ("Jet", "run")),
+    "with_field": (lambda e: gak.with_field(e, e.MET_pt * 2, "x").Jet.pt, ("Jet", "MET_pt")),
+    "an unused zip leg": (
+        lambda e: gak.zip({"a": e[e.run > 0].Jet.pt, "b": e[e.run > 0].Jet.eta}).a,
+        ("Jet", "run"),
+    ),
+    "a field list": (
+        lambda e: e[e.MET_pt > 15][["Jet", "run"]].Jet.pt,
+        ("Jet", "MET_pt", "run"),
+    ),
+    "a field first": (lambda e: e.Jet.pt[e.MET_pt > 15], ("Jet", "MET_pt")),
+}
+_WHOLE = {
+    "the whole record": lambda e: e[e.MET_pt > 15],
+    "gak.where": lambda e: gak.where(e.MET_pt > 15, e, e).MET_pt,
+    "a map over it": lambda e: e[e.MET_pt > 15].map(lambda chunk: chunk.Jet.pt),
+}
+
+
+@pytest.fixture
+def events(tmp_path: Path) -> Any:
+    path = tmp_path / "ev.parquet"
+    ak.to_parquet(_RAW, path)
+    return from_parquet("events", [str(path)], session=Session(AwkwardBackend()))
+
+
+@pytest.fixture
+def reads(events: Any, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    loader: Any = type(next(iter(events.session.sources().values())))
+    seen: list[Any] = []
+    read_partition, load_all = loader.read_partition, loader.__call__
+
+    def logged_read(self: Any, partition: Any, columns: Any, resources: Any) -> Any:
+        seen.append(columns)
+        return read_partition(self, partition, columns, resources)
+
+    def logged_load(self: Any) -> Any:
+        seen.append("all")
+        return load_all(self)
+
+    monkeypatch.setattr(loader, "read_partition", logged_read)
+    monkeypatch.setattr(loader, "__call__", logged_load)
+    return seen
+
+
+def _reference(build: Any) -> Any:
+    return ak.to_list(
+        graphed.materialize(build(from_awkward("ref", _RAW, session=Session(AwkwardBackend()))))
+    )
+
+
+@pytest.mark.parametrize(("build", "columns"), _NARROWED.values(), ids=_NARROWED)
+def test_a_field_after_a_record_op_reads_only_what_it_needs(
+    events: Any, reads: list[Any], build: Any, columns: tuple[str, ...]
+) -> None:
+    out = build(events)
+    assert graphed.read_columns(out, events.node_id) == columns
+    assert ak.to_list(graphed.materialize(out)) == _reference(build)
+    assert reads == [columns]
+
+
+@pytest.mark.parametrize("build", _WHOLE.values(), ids=_WHOLE)
+def test_a_look_at_the_whole_record_still_reads_every_column(
+    events: Any, reads: list[Any], build: Any
+) -> None:
+    out = build(events)
+    assert graphed.read_columns(out, events.node_id) is None
+    assert ak.to_list(graphed.materialize(out)) == _reference(build)
+    assert reads == ["all"]
+
+
+def test_a_plan_declares_and_reads_the_narrowed_columns(events: Any, reads: list[Any]) -> None:
+    plan = graphed.aggregate_plan(gak.sum(events[events.MET_pt > 15].Jet.pt))
+    assert plan.process.columns == ("Jet", "MET_pt")  # type: ignore[union-attr]
+    assert SequentialRunner().run(plan).value == pytest.approx(
+        _reference(lambda e: gak.sum(e[e.MET_pt > 15].Jet.pt))
+    )
+    assert reads == [("Jet", "MET_pt")]
+
+
+def test_a_field_after_a_join_reads_only_the_columns_it_needs(tmp_path: Path) -> None:
+    ak.to_parquet(_RAW, tmp_path / "ev.parquet")
+    ak.to_parquet(ak.Array({"w": np.arange(6.0) + 1}), tmp_path / "lu.parquet")
+    session = Session(AwkwardBackend())
+    ev = from_parquet("ev", [str(tmp_path / "ev.parquet")], session=session)
+    lu = from_parquet("lu", [str(tmp_path / "lu.parquet")], session=session)
+    joined = graphed.join(ev, lu, how="positional")
+    out = joined.MET_pt * joined.w
+    assert graphed.read_columns(out, ev.node_id) == ("Jet", "MET_pt")
+    assert ak.to_list(graphed.materialize(out)) == ak.to_list(_RAW.MET_pt * (np.arange(6.0) + 1))

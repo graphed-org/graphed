@@ -120,7 +120,7 @@ class _Total:
 
 
 class _Counting(AwkwardBackend):
-    """Counts each op's evaluations, and what it was asked to concatenate."""
+    """Counts each op's evaluations over data, and what it was asked to concatenate."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -128,7 +128,8 @@ class _Counting(AwkwardBackend):
         self.concatenated: list[ak.Array] = []
 
     def eval_stage(self, op: str, inputs: Any, params: Any) -> Any:
-        self.evaluated[op] += 1
+        if not any(isinstance(i, ak.Array) and ak.backend(i) == "typetracer" for i in inputs):
+            self.evaluated[op] += 1
         return super().eval_stage(op, inputs, params)
 
     def concat(self, blocks: Any) -> Any:

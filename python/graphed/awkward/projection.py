@@ -48,8 +48,8 @@ from graphed.session import CheckedExternal
 from graphed.systematics.by_label import _reach
 from graphed.systematics.varied import expanding
 
+from . import backend as _backend  # module-qualified: backend imports this module back
 from ._form_order import ordered_form
-from .backend import AwkwardForm
 
 _STRUCTURAL = ("is_list", "is_regular", "is_option", "is_indexed")
 
@@ -214,7 +214,7 @@ class _Summaries:
             ins.update(
                 (nid, session._inputs_of(nid)[:1])
                 for nid in externals
-                if not isinstance(session._forms[nid], AwkwardForm)
+                if not isinstance(session._forms[nid], _backend.AwkwardForm)
             )
             traced = {
                 nid: isinstance(getattr(session._forms[nid], "tt", None), _TRACED)
@@ -426,7 +426,7 @@ def _walked(
         # input. `eval_stage` re-wraps every operand with the backend's behavior, so the bare
         # typetracer is enough — a behavior property on the External's output still resolves.
         form = session.form_of(nid)
-        return form.tt if isinstance(form, AwkwardForm) else inputs[0]
+        return form.tt if isinstance(form, _backend.AwkwardForm) else inputs[0]
 
     memo: dict[int, object] = {}  # one memo, so a sub-DAG the outputs share is replayed once
     readers = _readers(session, [a for a in arrays if a.session is session])
@@ -525,6 +525,42 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     if path is not None and not (conservative and on_fail == "warn"):
         _keep(path, {name: dict(needs) for name, needs in result.read_buffers.items()})
     return result
+
+
+def _named_fields(arrays: Sequence[Array]) -> set[str]:
+    """Return every field name a ``field``/``fields`` op in the arrays' graphs accesses."""
+    names: set[str] = set()
+
+    def on_op(_nid: int, name: str, _ins: list[object], params: Mapping[str, Any]) -> object:
+        if name == "field":
+            names.add(str(params["field"]))
+        elif name == "fields":
+            names.update(str(params["fields"]).split(","))
+        return None
+
+    memo: dict[int, object] = {}
+    for array in arrays:
+        array.session.walk(
+            array, source=lambda _nid: None, op=on_op, external=lambda *_: None, memo=memo
+        )
+    return names
+
+
+def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
+    """Return the top-level fields of one source that ``arrays`` read, ``None`` for all of them.
+
+    The fields the typetracer touches, plus every source field a recorded access names: evaluation
+    replays each access, so a named field must be in the chunk even when its buffers go unread.
+    """
+    session = arrays[0].session
+    needs = project_buffers_many(arrays, on_fail="pass").buffers_for(
+        session.source_name(source_nid)
+    )
+    form = session.form_of(source_nid)
+    assert isinstance(form, _backend.AwkwardForm)  # this backend recorded the source
+    fields = set(form.tt.fields)
+    read = ({path.split(".")[0] for path in needs} | _named_fields(arrays)) & fields
+    return tuple(sorted(read)) if read and read != fields else None
 
 
 _KEPT_ENV = "GRAPHED_PROJECTION_CACHE"
