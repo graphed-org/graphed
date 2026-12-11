@@ -660,3 +660,23 @@ def _recording(path: Any, look: Any) -> tuple[int, int]:
 @pytest.mark.parametrize("look", _LOOKS.values(), ids=_LOOKS)
 def test_a_look_records_nothing_in_the_session(look: Any, path: Any) -> None:
     assert _recording(path, look) == _recording(path, None)
+
+
+_PEEKS = {
+    "head": lambda a: gak.head(a, 2),
+    "sample": lambda a: gak.sample(a, factor=2),
+    "to_list": gak.to_list,
+}
+
+
+@pytest.mark.parametrize("peek", _PEEKS.values(), ids=_PEEKS)
+def test_a_gak_peek_refuses_a_varied_array_as_head_does(peek: Any) -> None:
+    x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
+    varied = graphed.vary(x, "scale", up=x * 2, down=x / 2)
+    refusal = (
+        r"does not accept a Varied output; pass one universe with graphed\.systematics\.universe"
+    )
+    with pytest.raises(graphed.GraphedError, match=rf"graphed\.head {refusal}"):
+        graphed.head(varied)
+    with pytest.raises(graphed.GraphedError, match=rf"gak\.\w+ {refusal}"):
+        peek(varied)
