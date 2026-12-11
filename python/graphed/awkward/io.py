@@ -130,8 +130,10 @@ class _DatasetLoader:
     def read_partition(
         self, partition: Partition, columns: Sequence[str] | None, resources: Any
     ) -> ak.Array:
-        chunk = read_parquet_partition(partition, columns if columns else (self.columns or None))
-        return _on_form(chunk, self.form) if columns else chunk
+        # every leaf is the full selection, read as such: a column name may not survive as a path
+        if not columns or set(columns) >= set(self.form.columns()):
+            return read_parquet_partition(partition, self.columns or None)
+        return _on_form(read_parquet_partition(partition, columns), self.form)
 
     def projected_columns(self, outputs: Sequence[Array]) -> tuple[str, ...]:
         """Return the leaf columns the outputs' typetracer replay reads from this source.
@@ -224,38 +226,46 @@ def from_parquet(
     )
 
 
-def _paired(narrow: Any, whole: Any, keys: dict[str, str]) -> None:
-    """Map each form key of ``narrow`` to the key of the same path in ``whole``."""
-    if isinstance(narrow, ak.forms.UnmaskedForm) and not isinstance(whole, ak.forms.UnmaskedForm):
-        _paired(narrow.content, whole, keys)  # a column-selected read wraps records bufferlessly
-        return
-    keys[narrow.form_key] = whole.form_key
-    if isinstance(narrow, ak.forms.RecordForm):
-        for name in narrow.fields:
-            _paired(narrow.content(name), whole.content(name), keys)
-    elif hasattr(narrow, "content"):
-        _paired(narrow.content, whole.content, keys)
+def _unread_layout(form: Any, length: int, nplike: Any) -> Any:
+    """``length`` rows of ``form`` with every buffer a placeholder."""
+    keyed = ak.to_buffers(form.length_zero_array(), form_key="u{id}")[0]
+    placeholders = {
+        key: ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
+        for key, dtype in keyed.expected_from_buffers().items()
+    }
+    return ak.from_buffers(keyed, length, placeholders, highlevel=False)
+
+
+def _widened(narrow: Any, whole: Any) -> Any:
+    """Return layout ``narrow`` with every record field of ``whole``, unread ones placeholders.
+
+    The read's own nodes are kept: its option nodes need not be the recorded ones (an unmasked
+    or sliced bitmask), so their buffers cannot be re-keyed onto the recorded form.
+    """
+    if isinstance(narrow, ak.contents.UnmaskedArray) and not whole.is_option:
+        return _widened(narrow.content, whole)  # a column-selected read wraps records bufferlessly
+    if narrow.is_record:
+        nplike = narrow.backend.nplike
+        contents = [
+            _widened(narrow.content(name), whole.content(name))
+            if narrow.has_field(name)
+            else _unread_layout(whole.content(name), narrow.length, nplike)
+            for name in whole.fields
+        ]
+        return narrow.copy(contents=contents, fields=None if whole.is_tuple else whole.fields)
+    if narrow.is_numpy:
+        return narrow
+    return narrow.copy(content=_widened(narrow.content, whole.content))
 
 
 def _on_form(chunk: ak.Array, form: Any) -> ak.Array:
-    """Return a column-selected ``chunk`` on the source's full ``form``.
+    """Return a column-selected ``chunk`` with every field of the source's ``form``.
 
     Unread buffers are placeholders: an op that looks at which fields exist sees them all, and
     one that reads an unread buffer raises.
     """
-    narrow, length, buffers = ak.to_buffers(chunk, form_key="n{id}")
-    whole = ak.to_buffers(form.length_zero_array(), form_key="w{id}")[0]
-    keys: dict[str, str] = {}
-    _paired(narrow, whole, keys)
-    container: dict[str, Any] = {}
-    for key, buffer in buffers.items():
-        node, attribute = key.rsplit("-", 1)
-        container[f"{keys[node]}-{attribute}"] = buffer
-    nplike = chunk.layout.backend.nplike
-    for key, dtype in whole.expected_from_buffers().items():
-        unread = ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
-        container.setdefault(key, unread)
-    return ak.from_buffers(whole, length, container, behavior=chunk.behavior, attrs=chunk.attrs)
+    layout = _widened(chunk.layout, form)
+    return ak.Array(layout, behavior=chunk.behavior, attrs=chunk.attrs)
 
 
 def read_parquet_partition(partition: Partition, columns: Sequence[str] | None = None) -> ak.Array:

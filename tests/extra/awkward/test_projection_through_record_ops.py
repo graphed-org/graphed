@@ -222,3 +222,10 @@ def test_behavior_sees_every_field_of_a_narrowed_read(
         graphed.materialize(build(reference))
     )
     assert reads == [columns]
+
+
+def test_the_whole_record_reads_columns_whose_names_are_not_paths(tmp_path: Path) -> None:
+    names = {"pt[0]": [1.0, 2.0], "a.b": [3.0, 4.0], "z": [5.0, 6.0]}
+    ak.to_parquet(ak.Array(names), tmp_path / "odd.parquet")
+    events = from_parquet("odd", str(tmp_path / "odd.parquet"), session=Session(AwkwardBackend()))
+    assert ak.to_list(graphed.materialize(events)) == ak.to_list(ak.Array(names))

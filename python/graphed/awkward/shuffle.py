@@ -72,6 +72,12 @@ def _is_placeholder(buffer: Any) -> bool:
     return isinstance(buffer, ak.typetracer.PlaceholderArray)
 
 
+def _mask_unread(layout: Any) -> bool:
+    if isinstance(layout, (ak.contents.ByteMaskedArray, ak.contents.BitMaskedArray)):
+        return _is_placeholder(layout.mask.data)
+    return bool(layout.is_indexed) and _is_placeholder(layout.index.data)
+
+
 def _is_read(layout: Any) -> bool:
     return not any(_is_placeholder(b) for b in ak.to_buffers(layout)[2].values())
 
@@ -124,12 +130,15 @@ def _joined(parts: list[Any]) -> Any:
             content=_joined([p.content[: p.length * p.size] for p in parts]),
             zeros_length=length,
         )
-    if isinstance(head, (ak.contents.ByteMaskedArray, ak.contents.BitMaskedArray)) and not any(
-        _is_placeholder(p.mask.data) for p in parts
+    if all(isinstance(p, ak.contents.UnmaskedArray) for p in parts):
+        return head.copy(content=_joined([p.content for p in parts]))
+    # parquet reads of one dataset may mix option classes (a part without nulls reads unmasked)
+    if (
+        head.is_option
+        and not all(p.is_indexed for p in parts)
+        and not any(map(_mask_unread, parts))
     ):
         return _joined([p.to_IndexedOptionArray64() for p in parts])
-    if isinstance(head, ak.contents.UnmaskedArray):
-        return head.copy(content=_joined([p.content for p in parts]))
     if head.is_union and not any(
         _is_placeholder(p.tags.data) or _is_placeholder(p.index.data) for p in parts
     ):

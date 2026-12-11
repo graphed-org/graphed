@@ -8,6 +8,7 @@ from typing import Any
 import awkward as ak
 import pytest
 
+import graphed
 from graphed.awkward import AwkwardBackend, from_parquet, gak, to_parquet
 from graphed.session import Session
 
@@ -149,3 +150,34 @@ def test_is_none_of_a_nested_record_writes_a_flag_per_field(tmp_path: Path) -> N
     assert plan.process.columns == ("Jet.eta",)
     (written,) = to_parquet(out, str(tmp_path / "out"))
     assert ak.to_list(ak.from_parquet(written)) == ak.to_list(ak.is_none(_RAW.Jet, axis=1))
+
+
+def _nullable_files(tmp_path: Path) -> list[str]:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    rows = [{"a": i, "b": -i} for i in range(21)]
+    tables = {
+        "n0.parquet": {
+            "x": [None if i % 3 == 0 else float(i) for i in range(21)],
+            "r": [None if i == 4 else row for i, row in enumerate(rows)],
+        },
+        "n1.parquet": {"x": [float(i) for i in range(21)], "r": rows},
+    }
+    for name, columns in tables.items():
+        lists = [[i] * (i % 3) for i in range(21)]
+        pq.write_table(
+            pa.table({**columns, "j": lists, "y": [float(i) for i in range(21)]}), tmp_path / name
+        )
+    return [str(tmp_path / name) for name in tables]
+
+
+def test_nullable_columns_read_their_own_masks(tmp_path: Path) -> None:
+    paths = _nullable_files(tmp_path)
+    raw = ak.concatenate([ak.from_parquet(p) for p in paths])
+    events = from_parquet("events", paths, session=Session(AwkwardBackend()), steps_per_file=3)
+    assert ak.to_list(graphed.materialize(events.j)) == ak.to_list(raw.j)
+    cut = graphed.materialize(events[events.y > 1].r.a)
+    assert ak.to_list(cut) == ak.to_list(raw[raw.y > 1].r.a)
+    written = to_parquet(events.x * 1, str(tmp_path / "out"), steps_per_file=3)
+    back = ak.concatenate([ak.from_parquet(w).data for w in written])
+    assert ak.to_list(back) == ak.to_list(raw.x)
