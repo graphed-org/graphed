@@ -32,7 +32,7 @@ def test_refusals_hold_with_preview_on() -> None:
             "-m",
             "pytest",
             *CORPUS,
-            f"{Path(__file__).relative_to(ROOT)}::{CONTROL}",
+            f"{Path(__file__).relative_to(ROOT).as_posix()}::{CONTROL}",
             "-p",
             "no:cacheprovider",
             "-rA",
@@ -44,4 +44,4 @@ def test_refusals_hold_with_preview_on() -> None:
         check=False,
     )
     assert child.returncode == 0, child.stdout[-4000:]
-    assert f"PASSED {Path(__file__).relative_to(ROOT)}::{CONTROL}" in child.stdout
+    assert f"PASSED {Path(__file__).relative_to(ROOT).as_posix()}::{CONTROL}" in child.stdout

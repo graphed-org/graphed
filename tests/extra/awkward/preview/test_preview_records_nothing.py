@@ -107,8 +107,11 @@ PROGRAMS: dict[str, tuple[Callable[[], Any], Callable[[Session], list[Array]]]] 
 }
 
 
-def _pane(looks: list[str]) -> Any:
-    """Return a trace function showing every deferred local of a program, at each of its lines."""
+def _pane(looks: list[str], prior: Any) -> Any:
+    """Return a trace function showing every deferred local of a program, at each of its lines.
+
+    Every other frame goes to ``prior``, so a coverage tracer keeps measuring it.
+    """
     programs = {fn.__code__ for _, fn in PROGRAMS.values()}
 
     def lines(frame: FrameType, event: str, arg: object) -> Any:
@@ -118,7 +121,13 @@ def _pane(looks: list[str]) -> Any:
         return lines
 
     def calls(frame: FrameType, event: str, arg: object) -> Any:
-        return lines if frame.f_code in programs else None
+        if frame.f_code in programs:
+            return lines
+        if prior is None:
+            return None
+        local = prior(frame, event, arg)
+        sys.settrace(calls)  # coverage's tracer makes itself the global one on each call
+        return local
 
     return calls
 
@@ -131,11 +140,12 @@ def test_looking_records_nothing(name: str) -> None:
     for preview in (False, 3):
         session = Session(backend())
         session.preview = preview
-        sys.settrace(_pane(looks) if preview else None)
+        prior = sys.gettrace()
+        sys.settrace(_pane(looks, prior) if preview else prior)
         try:
             outputs = program(session)
         finally:
-            sys.settrace(None)
+            sys.settrace(prior)
         recorded.append((session.node_count(), session.serialized_ir(*outputs, optimize=False)))
     assert recorded[0] == recorded[1]
     assert any("\n  past a reduction" in look for look in looks)
