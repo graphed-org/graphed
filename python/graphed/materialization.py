@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence, Set
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass, field
 from functools import cache, partial
 from operator import add, index
@@ -206,8 +207,7 @@ def _read(
     A source in ``passed`` had its pass. One whose read list is every column, or whose partitions
     the backend cannot concatenate, is left to its lazy loader.
     """
-    resources = LocalResources()
-    try:
+    with _handles(None) as resources:
         for nid, data in sources_read(arrays).items():
             if nid in passed or not isinstance(data, PartitionedSource):
                 continue
@@ -217,8 +217,11 @@ def _read(
             if _chunks_join(session, data):
                 chunks = [data.read_partition(p, columns, resources) for p in data.partitions(1)]
                 _keep(session, nid, chunks, reads)
-    finally:
-        resources.close()
+
+
+def _handles(kept: WorkerResources | None) -> AbstractContextManager[WorkerResources]:
+    """Return ``kept``, or a fresh handle cache closed on exit."""
+    return closing(LocalResources()) if kept is None else nullcontext(kept)
 
 
 def _first(value: Any, n: int) -> tuple[Any, int]:
@@ -267,6 +270,7 @@ def _first_entries(
     load: Callable[[int], object],
     columns: dict[int, tuple[str, ...] | None],
     one_partition: bool = False,
+    resources: WorkerResources | None = None,
 ) -> tuple[dict[int, object], bool, Callable[[], Partition] | None, int]:
     """Return each source's first rows, whether every source ran out, a partition, and the rows.
 
@@ -277,7 +281,8 @@ def _first_entries(
     ``load`` gives a source read whole: one that is not partitioned, or whose chunks do not join.
     ``columns`` holds each source's projected columns across calls over the same ``arrays``;
     ``one_partition`` reads no partition past each source's first, and cuts every source to the
-    rows of a first partition shorter than ``entries``.
+    rows of a first partition shorter than ``entries``. ``resources`` keeps the opened files
+    beyond this call.
     """
     reads: dict[int, object] = {}
     exhausted = True
@@ -286,14 +291,13 @@ def _first_entries(
     reached = cache(lambda: session._reached(arrays))
     paired = cache(lambda: _paired_by_chunk(session, reached()))
     fed = cache(lambda: _partition_fed(session, arrays, reached()))
-    resources = LocalResources()
-    try:
+    with _handles(resources) as handles:
         for nid, data in sources_read(arrays).items():
             if isinstance(data, PartitionedSource) and _chunks_join(session, data):
                 if nid not in columns:
                     columns[nid] = _columns(data, arrays, nid)
                 chunks, rows, ended, parts = _read_first(
-                    data, columns[nid], entries, resources, one_partition
+                    data, columns[nid], entries, handles, one_partition
                 )
                 if not ended:
                     held = min(held, rows)
@@ -316,45 +320,49 @@ def _first_entries(
                 reads[nid], rows = _first(load(nid), entries)
                 ended = rows < entries
             exhausted = exhausted and ended
-    finally:
-        resources.close()
     if held < entries:  # rows pair across sources, so none holds more than the shortest
         reads = {nid: _first(value, held)[0] for nid, value in reads.items()}
     return reads, exhausted, first if len(fed()) == 1 else None, held
 
 
-def _read_chunk(
-    data: PartitionedSource, partition: Partition, columns: Sequence[str] | None
-) -> object:
-    resources = LocalResources()
-    try:
-        return data.read_partition(partition, columns, resources)
-    finally:
-        resources.close()
+def _holder(arrays: Sequence[Array], partition: Partition) -> tuple[int, PartitionedSource] | None:
+    """Return the first source ``arrays`` read whose files hold ``partition``, the one it cuts."""
+    place = (partition.uri, partition.tree)
+    return next(
+        (
+            (nid, data)
+            for nid, data in sources_read(arrays).items()
+            if isinstance(data, PartitionedSource)
+            and any((p.uri, p.tree) == place for p in data.partitions(1))
+        ),
+        None,
+    )
 
 
 def _partition_chunk(
-    arrays: Sequence[Array], partition: Partition
+    arrays: Sequence[Array],
+    partition: Partition,
+    resources: WorkerResources | None = None,
+    columns: dict[int, tuple[str, ...] | None] | None = None,
 ) -> tuple[int, Callable[[], object], Callable[[], str], Callable[[], Partition]]:
     """Return the source holding ``partition``, its chunk's read and label, and its partition.
 
     The partition is the one a task hands a ``partition=True`` function; the label is the one a
-    plan's task gives the chunk, worked out only when asked for.
+    plan's task gives the chunk, worked out only when asked for. ``resources`` keeps the opened
+    file beyond the read; ``columns`` holds the source's projected columns across calls.
     """
-    place = (partition.uri, partition.tree)
-    found = [
-        (nid, data)
-        for nid, data in sources_read(arrays).items()
-        if isinstance(data, PartitionedSource)
-        and any((p.uri, p.tree) == place for p in data.partitions(1))
-    ]
-    if not found:
+    found = _holder(arrays, partition)
+    if found is None:
         raise ValueError(f"no source of these results holds {partition}")
-    nid, data = found[0]
+    nid, data = found
+    known = {} if columns is None else columns
     read: list[object] = []
 
     def chunk() -> object:
-        read.append(_read_chunk(data, partition, _columns(data, arrays, nid)))
+        if nid not in known:
+            known[nid] = _columns(data, arrays, nid)
+        with _handles(resources) as handles:
+            read.append(data.read_partition(partition, known[nid], handles))
         return read[-1]
 
     def label() -> str:
