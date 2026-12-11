@@ -191,7 +191,8 @@ def to_wire(block: ak.Array) -> bytes:
     The bytes are content-addressed.
     """
     form, length, container = ak.to_buffers(block)
-    packed = {k: np.asarray(v) for k, v in container.items()}
+    # an unread buffer crosses as its placeholder, so the receiver still holds the full form
+    packed = {k: v if _is_placeholder(v) else np.asarray(v) for k, v in container.items()}
     return pickle.dumps((ordered_form(form).to_dict(), int(length), packed), protocol=5)
 
 
