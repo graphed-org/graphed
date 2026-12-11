@@ -74,20 +74,40 @@ def _evaluation_columns(
         return ()
     leaves = source_form.tt.layout.form.columns()
     needs = project_buffers(array, on_fail="pass").buffers_for(source_name)
+    names = _accessed_names(array)
     out: set[str] = set()
     for f in sorted(accessed):
-        data_paths = [
-            p
-            for p, need in needs.items()
-            if need.value == "data" and (p == f or p.startswith(f + "."))
-        ]
-        if data_paths:
-            for p in data_paths:
-                out.update(c for c in leaves if c == p or c.startswith(p + "."))
-        else:
-            under = sorted(c for c in leaves if c == f or c.startswith(f + "."))
-            out.add(under[0] if under else f)
+        under = sorted(c for c in leaves if c == f or c.startswith(f + "."))
+        for p, need in needs.items():
+            if need.value == "data" and (p == f or p.startswith(f + ".")):
+                out.update(c for c in under if c == p or c.startswith(p + "."))
+        # a nested path the graph names is replayed too, so it keeps at least its cheapest leaf
+        named = {f} | {
+            ".".join(parts[:i])
+            for parts in (c.split(".") for c in under)
+            for i in range(2, len(parts) + 1)
+            if parts[i - 1] in names
+        }
+        for path in sorted(named):
+            below = [c for c in under if c == path or c.startswith(path + ".")]
+            if not any(c in out for c in below):
+                out.add(below[0] if below else path)
     return tuple(sorted(out))
+
+
+def _accessed_names(array: Any) -> set[str]:
+    """Return every field name a ``field``/``fields`` op in the recorded graph accesses."""
+    names: set[str] = set()
+
+    def on_op(_nid: int, name: str, _ins: list[object], params: Any) -> object:
+        if name == "field":
+            names.add(str(params["field"]))
+        elif name == "fields":
+            names.update(f for f in str(params["fields"]).split(",") if f)
+        return None
+
+    array.session.walk(array, source=lambda _nid: None, op=on_op, external=lambda *_: None)
+    return names
 
 
 def _evaluation_columns_union(
