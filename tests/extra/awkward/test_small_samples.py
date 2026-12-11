@@ -669,8 +669,8 @@ _PEEKS = {
 }
 
 
-@pytest.mark.parametrize("peek", _PEEKS.values(), ids=_PEEKS)
-def test_a_gak_peek_refuses_a_varied_array_as_head_does(peek: Any) -> None:
+@pytest.mark.parametrize(("name", "peek"), _PEEKS.items(), ids=_PEEKS)
+def test_a_gak_peek_refuses_a_varied_array_as_head_does(name: str, peek: Any) -> None:
     x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
     varied = graphed.vary(x, "scale", up=x * 2, down=x / 2)
     refusal = (
@@ -678,5 +678,5 @@ def test_a_gak_peek_refuses_a_varied_array_as_head_does(peek: Any) -> None:
     )
     with pytest.raises(graphed.GraphedError, match=rf"graphed\.head {refusal}"):
         graphed.head(varied)
-    with pytest.raises(graphed.GraphedError, match=rf"gak\.\w+ {refusal}"):
+    with pytest.raises(graphed.GraphedError, match=rf"gak\.{name} {refusal}"):
         peek(varied)
