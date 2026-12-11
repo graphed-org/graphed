@@ -13,6 +13,8 @@ import graphed
 from graphed.awkward import AwkwardBackend, from_parquet, to_parquet
 from graphed.session import Session
 
+pytest.importorskip("pyarrow")
+
 
 class _Event(ak.Array):  # type: ignore[misc]
     @property
