@@ -218,9 +218,14 @@ def test_held_rows_key(tmp_path: Path) -> None:
     pytest.importorskip("pyarrow")
 
     def files() -> Any:
-        ak.to_parquet(ak.Array({"x": np.arange(500.0)}), tmp_path / "ev0.parquet")
-        ak.to_parquet(ak.Array({"x": np.arange(500.0, 2000.0)}), tmp_path / "ev1.parquet")
-        ak.to_parquet(ak.Array({"w": np.ones(2000)}), tmp_path / "lu.parquet")
+        ak.to_parquet(
+            ak.Array({"x": np.arange(500.0), "u": np.zeros(500)}), tmp_path / "ev0.parquet"
+        )
+        ak.to_parquet(
+            ak.Array({"x": np.arange(500.0, 2000.0), "u": np.zeros(1500)}),
+            tmp_path / "ev1.parquet",
+        )
+        ak.to_parquet(ak.Array({"w": np.ones(2000), "v": np.zeros(2000)}), tmp_path / "lu.parquet")
         session = Session(AwkwardBackend())
         ev = from_parquet(
             "ev", [str(tmp_path / f"ev{i}.parquet") for i in (0, 1)], session=session

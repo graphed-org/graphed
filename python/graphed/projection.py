@@ -159,7 +159,9 @@ def read_columns(
     This is the read set the compiled-IR *evaluation* needs — every field the IR replays must exist
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
     ``PartitionedSource.read_partition(partition, columns, ...)`` (``None`` reads the source's full
-    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans;
+    selection) for a source that declares no ``projected_columns``; a source that declares one,
+    such as ``graphed.awkward.from_parquet`` or ``uproot.graphed``, is passed its own answer
+    instead. The dask-awkward ``necessary_columns`` analogue for graphed plans;
     backend-agnostic, using only the generic ``session.walk`` graph traversal.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the

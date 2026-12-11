@@ -20,7 +20,7 @@ import operator
 import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal, cast, overload
 
 import awkward as ak
@@ -35,6 +35,7 @@ from graphed.core import Partition
 from graphed.core.execution import Plan, SequentialRunner, WorkerResources
 from graphed.errors import GraphedError
 from graphed.execute import CompiledGraph, refuse_chunk_partials, resolved_partition
+from graphed.projection import BufferNeed
 from graphed.services import bind_externals
 from graphed.session import reader
 from graphed.varied import member_of, refuse_container, union_labels
@@ -74,6 +75,7 @@ from ._varied_write import (
 )
 from .backend import AwkwardBackend, AwkwardForm, _canonical, shipped_behavior
 from .functions import fill_none
+from .projection import project_buffers_many
 
 
 def _schema_form(paths: Sequence[str], columns: Sequence[str] | None) -> AwkwardForm:
@@ -107,6 +109,7 @@ class _DatasetLoader:
 
     paths: tuple[str, ...]
     columns: tuple[str, ...] | None
+    form: Any = field(compare=False, repr=False)  # the recorded source form
     steps_per_file: int = 1
     open_files: bool = False
 
@@ -127,7 +130,27 @@ class _DatasetLoader:
     def read_partition(
         self, partition: Partition, columns: Sequence[str] | None, resources: Any
     ) -> ak.Array:
-        return read_parquet_partition(partition, columns if columns else (self.columns or None))
+        chunk = read_parquet_partition(partition, columns if columns else (self.columns or None))
+        return _on_form(chunk, self.form) if columns else chunk
+
+    def projected_columns(self, outputs: Sequence[Array]) -> tuple[str, ...]:
+        """Return the leaf columns the outputs' typetracer replay reads from this source.
+
+        A chunk keeps the recorded form (`_on_form`), so a leaf it does not read is never needed:
+        DATA reads a leaf, an offsets-only need its first leaf (parquet stores no offsets alone).
+        """
+        session = outputs[0].session
+        nid = next(n for n, data in session.sources().items() if data is self)
+        needs = project_buffers_many(list(outputs), on_fail="pass").buffers_for(
+            session.source_name(nid)
+        )
+        leaves = sorted(self.form.columns())
+        under = {p: [c for c in leaves if c == p or c.startswith(p + ".")] for p in needs}
+        read = {c for p, need in needs.items() if need is BufferNeed.DATA for c in under[p]}
+        for p, need in needs.items():
+            if need is BufferNeed.OFFSETS and under[p] and not read.intersection(under[p]):
+                read.add(under[p][0])
+        return tuple(sorted(read)) or tuple(leaves[:1])  # a length alone still reads one leaf
 
     def num_entries(self, partition: Partition) -> int:
         return gpq.num_rows(partition.uri)
@@ -187,7 +210,9 @@ def from_parquet(
     form = _schema_form(paths, columns)
     if steps_per_file < 1:
         raise ValueError(f"steps_per_file must be >= 1, got {steps_per_file}")
-    loader = _DatasetLoader(paths, tuple(columns) if columns else None, steps_per_file, open_files)
+    loader = _DatasetLoader(
+        paths, tuple(columns) if columns else None, form.tt.layout.form, steps_per_file, open_files
+    )
     return gpq.deferred_source(
         name,
         paths=paths,
@@ -197,6 +222,40 @@ def from_parquet(
         steps_per_file=steps_per_file,
         open_files=open_files,
     )
+
+
+def _paired(narrow: Any, whole: Any, keys: dict[str, str]) -> None:
+    """Map each form key of ``narrow`` to the key of the same path in ``whole``."""
+    if isinstance(narrow, ak.forms.UnmaskedForm) and not isinstance(whole, ak.forms.UnmaskedForm):
+        _paired(narrow.content, whole, keys)  # a column-selected read wraps records bufferlessly
+        return
+    keys[narrow.form_key] = whole.form_key
+    if isinstance(narrow, ak.forms.RecordForm):
+        for name in narrow.fields:
+            _paired(narrow.content(name), whole.content(name), keys)
+    elif hasattr(narrow, "content"):
+        _paired(narrow.content, whole.content, keys)
+
+
+def _on_form(chunk: ak.Array, form: Any) -> ak.Array:
+    """Return a column-selected ``chunk`` on the source's full ``form``.
+
+    Unread buffers are placeholders: an op that looks at which fields exist sees them all, and
+    one that reads an unread buffer raises.
+    """
+    narrow, length, buffers = ak.to_buffers(chunk, form_key="n{id}")
+    whole = ak.to_buffers(form.length_zero_array(), form_key="w{id}")[0]
+    keys: dict[str, str] = {}
+    _paired(narrow, whole, keys)
+    container: dict[str, Any] = {}
+    for key, buffer in buffers.items():
+        node, attribute = key.rsplit("-", 1)
+        container[f"{keys[node]}-{attribute}"] = buffer
+    nplike = chunk.layout.backend.nplike
+    for key, dtype in whole.expected_from_buffers().items():
+        unread = ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
+        container.setdefault(key, unread)
+    return ak.from_buffers(whole, length, container, behavior=chunk.behavior, attrs=chunk.attrs)
 
 
 def read_parquet_partition(partition: Partition, columns: Sequence[str] | None = None) -> ak.Array:

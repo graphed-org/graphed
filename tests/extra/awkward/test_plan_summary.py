@@ -63,9 +63,9 @@ def test_it_says_when_it_writes(events: Any, tmp_path: Path) -> None:
     assert repr(_plan(events.x, reduce=_reduce, writes=[write])).endswith(", writes 1 dataset")
 
 
-def test_every_column_is_said_so(events: Any) -> None:
+def test_a_whole_record_counts_every_column(events: Any) -> None:
     plan = _plan(events, reduce=_reduce)
-    assert repr(plan).endswith("reads every column")
+    assert repr(plan).endswith("reads 2 columns")
 
 
 def test_a_collated_plan_names_its_plans(tmp_path: Path, events: Any) -> None:
