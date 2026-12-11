@@ -3,4 +3,6 @@
 * Writing to parquet with ``graphed.awkward.to_parquet`` no longer fails with ``no field named ...``
   when the graph accesses a nested field whose values the output never uses, such as the unused leg
   of ``gak.zip({"a": events.Jet.pt, "b": events.Jet.eta}).a`` or a field ``gak.without_field``
-  drops. The write now reads one leaf of every nested field the graph names (#373).
+  drops. The write reads one leaf of every nested field the graph names, every leaf of a field it
+  cannot run without, and every column for a behavior property taken straight off the source
+  (``events.doubled``), which also failed before (#373).
