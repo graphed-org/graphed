@@ -595,3 +595,42 @@ def test_head_reads_all_of_the_first_partition_before_spanning_a_second() -> Non
     )
     assert ak.to_list(graphed.head(out, 3)) == [62.0, 63.0, 64.0]
     assert {i for i, _, _ in files.reads} == {0}
+
+
+_SCALARS = {
+    "chained reduction": lambda x: gak.sum(gak.sum(x, axis=1), axis=0),
+    "axis=None": lambda x: gak.sum(x, axis=None),
+    "whole-array max": gak.max,
+    "an element": lambda x: x[0][0],
+    "a scalar map": lambda x: x.map(ak.sum),
+}
+
+
+@pytest.mark.parametrize("n", [0, 1, 5])
+@pytest.mark.parametrize("build", _SCALARS.values(), ids=_SCALARS)
+def test_head_and_sample_of_a_scalar_return_its_value(build: Any, n: int) -> None:
+    x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
+    scalar = build(x)
+    value = graphed.materialize(scalar)
+    assert np.ndim(value) == 0
+    assert graphed.head(scalar, n) == value
+    assert gak.sample(scalar, factor=2) == value
+
+
+@pytest.mark.parametrize(("factor", "error"), [(0, ValueError), ("2", TypeError)])
+def test_sample_of_a_scalar_refuses_a_bad_factor(factor: Any, error: type[Exception]) -> None:
+    x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
+    with pytest.raises(error):
+        gak.sample(gak.sum(x, axis=None), factor=factor)
+
+
+def test_head_of_a_numpy_aggregate_returns_its_value() -> None:
+    flat = gnp.from_array("y", np.arange(6.0), session=Session(gnp.NumpyBackend()))
+    assert graphed.head(flat.sum(), 0) == 15.0
+
+
+def test_head_of_rows_past_a_reduction_still_shortens_them() -> None:
+    x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
+    per_row = gak.sum(x, axis=1)
+    assert ak.to_list(graphed.head(x[0], 1)) == [1.0]
+    assert ak.to_list(graphed.head(per_row - gak.mean(per_row), 2)) == [1.0, -2.0]
