@@ -55,10 +55,10 @@ def _syntactic_fields(array: Any, source_node_id: int) -> set[str] | None:
     return None if (whole[0] or not found) else found
 
 
-def _evaluation_columns(
+def _candidates(
     array: Any, source_node_id: int, source_name: str, source_form: AwkwardForm
-) -> tuple[str, ...]:
-    """Return the per-task read list.
+) -> tuple[set[str], set[str]] | None:
+    """Return the leaves one output's graph reads, and every leaf of the fields it accesses.
 
     The graph's SYNTACTIC source-field accesses, refined per field by the buffer projection.
 
@@ -66,19 +66,19 @@ def _evaluation_columns(
     never touches (a zip's untouched legs) — so the syntactic set decides WHICH fields must
     exist; the buffer view then decides which LEAVES to read for each: DATA needs read their
     leaves, an offsets-only field reads its CHEAPEST CARRIER leaf (parquet has no standalone
-    counter column — R15.8's translation). The list is kept only when the graph replays on a
-    source holding just it, else widened to every leaf of the accessed fields. An empty tuple means
-    "everything" (the whole source is consumed).
+    counter column — R15.8's translation). ``None`` means the whole source is consumed.
     """
     accessed = _syntactic_fields(array, source_node_id)
     if accessed is None:
-        return ()
+        return None
     leaves = source_form.tt.layout.form.columns()
     needs = project_buffers(array, on_fail="pass").buffers_for(source_name)
     names = _named_fields([array], set()) or set()  # no behavior rule on this path: #374
     out: set[str] = set()
+    whole: set[str] = set()
     for f in sorted(accessed):
         under = sorted(c for c in leaves if c == f or c.startswith(f + "."))
+        whole.update(under)
         for p, need in needs.items():
             if need.value == "data" and (p == f or p.startswith(f + ".")):
                 out.update(c for c in under if c == p or c.startswith(p + "."))
@@ -94,11 +94,28 @@ def _evaluation_columns(
             below = [c for c in under if c == path or c.startswith(path + ".")]
             if not any(c in out for c in below):
                 out.add(below[0] if below else path)
-    whole = [c for c in leaves if any(c == f or c.startswith(f + ".") for f in accessed)]
-    for read in (sorted(out), whole):
-        if replays_on([array], source_node_id, read):
-            return tuple(sorted(read))
+    return out, whole
+
+
+def _replayed(
+    arrays: Sequence[Any], source_node_id: int, out: set[str], whole: set[str]
+) -> tuple[str, ...]:
+    """Return the first of ``out``, ``whole`` the graphs replay on, else ``()`` (everything)."""
+    for read in dict.fromkeys((tuple(sorted(out)), tuple(sorted(whole)))):
+        if replays_on(arrays, source_node_id, read):
+            return read
     return ()
+
+
+def _evaluation_columns(
+    array: Any, source_node_id: int, source_name: str, source_form: AwkwardForm
+) -> tuple[str, ...]:
+    """Return the per-task read list (`_candidates`, kept when the graph replays on it).
+
+    An empty tuple means "everything".
+    """
+    found = _candidates(array, source_node_id, source_name, source_form)
+    return () if found is None else _replayed([array], source_node_id, *found)
 
 
 def _evaluation_columns_union(
@@ -106,13 +123,15 @@ def _evaluation_columns_union(
 ) -> tuple[str, ...]:
     """Return the read list widened over EVERY marked output (§6.4f).
 
-    The union of each output's projected source-field accesses, `()` (read everything) absorbing
-    when any output consumes the whole source.
+    The union of each output's candidates, checked by one replay of all of them; `()` (read
+    everything) absorbing when any output consumes the whole source.
     """
-    union: set[str] = set()
-    for out in outputs:
-        cols = _evaluation_columns(out, source_node_id, source_name, source_form)
-        if not cols:
+    out: set[str] = set()
+    whole: set[str] = set()
+    for array in outputs:
+        found = _candidates(array, source_node_id, source_name, source_form)
+        if found is None:
             return ()
-        union.update(cols)
-    return tuple(sorted(union))
+        out |= found[0]
+        whole |= found[1]
+    return _replayed(outputs, source_node_id, out, whole)
