@@ -81,14 +81,15 @@ def _evaluation_columns(
         for p, need in needs.items():
             if need.value == "data" and (p == f or p.startswith(f + ".")):
                 out.update(c for c in under if c == p or c.startswith(p + "."))
-        # a nested path the graph names is replayed too, so it keeps at least its cheapest leaf
+        # a nested path the graph names is replayed too, so it keeps at least one leaf; deepest
+        # first, so a descendant's leaf also carries its ancestors
         named = {f} | {
             ".".join(parts[:i])
             for parts in (c.split(".") for c in under)
             for i in range(2, len(parts) + 1)
             if parts[i - 1] in names
         }
-        for path in sorted(named):
+        for path in sorted(named, reverse=True):
             below = [c for c in under if c == path or c.startswith(path + ".")]
             if not any(c in out for c in below):
                 out.add(below[0] if below else path)
@@ -96,11 +97,11 @@ def _evaluation_columns(
 
 
 def _accessed_names(array: Any) -> set[str]:
-    """Return every field name a ``field``/``fields`` op in the recorded graph accesses."""
+    """Return every field name a ``field``, ``fields`` or ``ak.without_field`` op names."""
     names: set[str] = set()
 
     def on_op(_nid: int, name: str, _ins: list[object], params: Any) -> object:
-        if name == "field":
+        if name in ("field", "ak.without_field"):
             names.add(str(params["field"]))
         elif name == "fields":
             names.update(f for f in str(params["fields"]).split(",") if f)

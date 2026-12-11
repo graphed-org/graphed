@@ -38,6 +38,16 @@ _CASES = {
         {"Jet.eta", "Jet.pt", "run"},
         _RAW.Jet.pt[_RAW.run > 0],
     ),
+    "a dropped field": (
+        lambda e: gak.without_field(e.Jet, "eta").pt,
+        {"Jet.eta", "Jet.pt"},
+        _RAW.Jet.pt,
+    ),
+    "a deep leaf carries its ancestors": (
+        lambda e: gak.num(e.Jet.sub.x, axis=1),
+        {"Jet.sub.x"},
+        ak.num(_RAW.Jet, axis=1),
+    ),
     "one used field": (lambda e: e.Jet.pt * 2, {"Jet.pt"}, _RAW.Jet.pt * 2),
 }
 
