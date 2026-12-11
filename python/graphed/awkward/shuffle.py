@@ -58,9 +58,8 @@ def partition(
     return tuple(block[dest == d] for d in range(parts))
 
 
-def _unread(layout: Any, length: int) -> Any:
-    """``length`` rows of ``layout``'s form with every buffer a placeholder."""
-    form, nplike = layout.form, layout.backend.nplike
+def _unread(form: Any, length: int, nplike: Any) -> Any:
+    """``length`` rows of ``form`` with every buffer a placeholder."""
     placeholders = {
         key: ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
         for key, dtype in form.expected_from_buffers().items()
@@ -166,7 +165,7 @@ def _joined(parts: list[Any]) -> Any:
             index=ak.index.Index64(np.concatenate(rebased)),
             content=_joined([p.content for p in parts]),
         )
-    return _unread(head, length)
+    return _unread(head.form, length, head.backend.nplike)
 
 
 def concat(blocks: Sequence[ak.Array]) -> ak.Array:

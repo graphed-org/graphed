@@ -76,6 +76,7 @@ from ._varied_write import (
 from .backend import AwkwardBackend, AwkwardForm, _canonical, shipped_behavior
 from .functions import fill_none
 from .projection import project_buffers_many
+from .shuffle import _unread
 
 
 def _schema_form(paths: Sequence[str], columns: Sequence[str] | None) -> AwkwardForm:
@@ -147,10 +148,16 @@ class _DatasetLoader:
             session.source_name(nid)
         )
         leaves = sorted(self.form.columns())
-        under = {p: [c for c in leaves if c == p or c.startswith(p + ".")] for p in needs}
-        read = {c for p, need in needs.items() if need is BufferNeed.DATA for c in under[p]}
+        under: dict[str, list[str]] = {}
+        for c in leaves:
+            parts = c.split(".")
+            for i in range(1, len(parts) + 1):
+                under.setdefault(".".join(parts[:i]), []).append(c)
+        read = {
+            c for p, need in needs.items() if need is BufferNeed.DATA for c in under.get(p, ())
+        }
         for p, need in needs.items():
-            if need is BufferNeed.OFFSETS and under[p] and not read.intersection(under[p]):
+            if need is BufferNeed.OFFSETS and under.get(p) and not read.intersection(under[p]):
                 read.add(under[p][0])
         return tuple(sorted(read)) or tuple(leaves[:1])  # a length alone still reads one leaf
 
@@ -213,7 +220,11 @@ def from_parquet(
     if steps_per_file < 1:
         raise ValueError(f"steps_per_file must be >= 1, got {steps_per_file}")
     loader = _DatasetLoader(
-        paths, tuple(columns) if columns else None, form.tt.layout.form, steps_per_file, open_files
+        paths,
+        tuple(columns) if columns else None,
+        _keyed(form.tt.layout.form),
+        steps_per_file,
+        open_files,
     )
     return gpq.deferred_source(
         name,
@@ -226,14 +237,9 @@ def from_parquet(
     )
 
 
-def _unread_layout(form: Any, length: int, nplike: Any) -> Any:
-    """``length`` rows of ``form`` with every buffer a placeholder."""
-    keyed = ak.to_buffers(form.length_zero_array(), form_key="u{id}")[0]
-    placeholders = {
-        key: ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
-        for key, dtype in keyed.expected_from_buffers().items()
-    }
-    return ak.from_buffers(keyed, length, placeholders, highlevel=False)
+def _keyed(form: Any) -> Any:
+    """``form`` with a distinct key per buffer, so its placeholders cannot collide."""
+    return ak.to_buffers(form.length_zero_array(), form_key="u{id}")[0]
 
 
 def _widened(narrow: Any, whole: Any) -> Any:
@@ -249,7 +255,7 @@ def _widened(narrow: Any, whole: Any) -> Any:
         contents = [
             _widened(narrow.content(name), whole.content(name))
             if narrow.has_field(name)
-            else _unread_layout(whole.content(name), narrow.length, nplike)
+            else _unread(whole.content(name), narrow.length, nplike)
             for name in whole.fields
         ]
         return narrow.copy(contents=contents, fields=None if whole.is_tuple else whole.fields)
