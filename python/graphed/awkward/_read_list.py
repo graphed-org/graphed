@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .backend import AwkwardForm
-from .projection import project_buffers
+from .projection import _named_fields, project_buffers, replays_on
 
 
 def _syntactic_fields(array: Any, source_node_id: int) -> set[str] | None:
@@ -66,15 +66,16 @@ def _evaluation_columns(
     never touches (a zip's untouched legs) — so the syntactic set decides WHICH fields must
     exist; the buffer view then decides which LEAVES to read for each: DATA needs read their
     leaves, an offsets-only field reads its CHEAPEST CARRIER leaf (parquet has no standalone
-    counter column — R15.8's translation). An empty tuple means "everything" (the whole source
-    is consumed).
+    counter column — R15.8's translation). The list is kept only when the graph replays on a
+    source holding just it, else widened to every leaf of the accessed fields. An empty tuple means
+    "everything" (the whole source is consumed).
     """
     accessed = _syntactic_fields(array, source_node_id)
     if accessed is None:
         return ()
     leaves = source_form.tt.layout.form.columns()
     needs = project_buffers(array, on_fail="pass").buffers_for(source_name)
-    names = _accessed_names(array)
+    names = _named_fields([array], set()) or set()  # no behavior rule on this path: #374
     out: set[str] = set()
     for f in sorted(accessed):
         under = sorted(c for c in leaves if c == f or c.startswith(f + "."))
@@ -93,22 +94,11 @@ def _evaluation_columns(
             below = [c for c in under if c == path or c.startswith(path + ".")]
             if not any(c in out for c in below):
                 out.add(below[0] if below else path)
-    return tuple(sorted(out))
-
-
-def _accessed_names(array: Any) -> set[str]:
-    """Return every field name a ``field``, ``fields`` or ``ak.without_field`` op names."""
-    names: set[str] = set()
-
-    def on_op(_nid: int, name: str, _ins: list[object], params: Any) -> object:
-        if name in ("field", "ak.without_field"):
-            names.add(str(params["field"]))
-        elif name == "fields":
-            names.update(f for f in str(params["fields"]).split(",") if f)
-        return None
-
-    array.session.walk(array, source=lambda _nid: None, op=on_op, external=lambda *_: None)
-    return names
+    whole = [c for c in leaves if any(c == f or c.startswith(f + ".") for f in accessed)]
+    for read in (sorted(out), whole):
+        if replays_on([array], source_node_id, read):
+            return tuple(sorted(read))
+    return ()
 
 
 def _evaluation_columns_union(

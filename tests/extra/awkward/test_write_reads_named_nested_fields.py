@@ -11,9 +11,13 @@ import pytest
 from graphed.awkward import AwkwardBackend, from_parquet, gak, to_parquet
 from graphed.session import Session
 
+pytest.importorskip("pyarrow")
+
 _RAW = ak.Array(
     {
         "run": [0, 1, 2],
+        "MET_pt": [10.0, 20.0, 30.0],
+        "junk": [0.0, 1.0, 2.0],
         "Jet": [
             [{"pt": 40.0, "eta": 0.1, "sub": {"x": 1.0, "y": 2.0}}],
             [],
@@ -40,8 +44,18 @@ _CASES = {
     ),
     "a dropped field": (
         lambda e: gak.without_field(e.Jet, "eta").pt,
-        {"Jet.eta", "Jet.pt"},
+        {"Jet.eta", "Jet.pt", "Jet.sub.x", "Jet.sub.y"},
         _RAW.Jet.pt,
+    ),
+    "a dropped source field": (
+        lambda e: gak.without_field(e, "junk").Jet.pt,
+        None,
+        _RAW.Jet.pt,
+    ),
+    "a dropped field after a mask": (
+        lambda e: gak.without_field(e[e.MET_pt > 15], "junk").Jet.pt,
+        None,
+        _RAW[_RAW.MET_pt > 15].Jet.pt,
     ),
     "a deep leaf carries its ancestors": (
         lambda e: gak.num(e.Jet.sub.x, axis=1),
@@ -54,13 +68,41 @@ _CASES = {
 
 @pytest.mark.parametrize(("build", "columns", "expected"), _CASES.values(), ids=_CASES)
 def test_a_write_reads_each_named_nested_field(
-    tmp_path: Path, build: Any, columns: set[str], expected: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Any, columns: Any, expected: Any
 ) -> None:
     ak.to_parquet(_RAW, tmp_path / "ev.parquet")
     session = Session(AwkwardBackend())
     events = from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
+    loader: Any = type(next(iter(session.sources().values())))
+    reads: list[Any] = []
+    read_partition = loader.read_partition
+
+    def logged_read(self: Any, partition: Any, cols: Any, resources: Any) -> Any:
+        reads.append(cols)
+        return read_partition(self, partition, cols, resources)
+
+    monkeypatch.setattr(loader, "read_partition", logged_read)
     out = build(events)
     plan: Any = to_parquet(out, str(tmp_path / "plan"), compute=False)
-    assert set(plan.process.columns) == columns
+    read = None if plan.process.columns is None else set(plan.process.columns)
+    assert read == columns
     (written,) = to_parquet(out, str(tmp_path / "out"))
     assert ak.to_list(ak.from_parquet(written).data) == ak.to_list(expected)
+    assert reads == [plan.process.columns]
+
+
+class _Doubled(ak.Array):  # type: ignore[misc]
+    @property
+    def doubled(self) -> Any:
+        return self.run * 2
+
+
+def test_a_property_off_the_source_reads_every_column(tmp_path: Path) -> None:
+    ak.to_parquet(ak.with_name(_RAW, "Ev"), tmp_path / "ev.parquet")
+    behavior: Any = {("*", "Ev"): _Doubled}
+    session = Session(AwkwardBackend(behavior=behavior))
+    events = from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
+    plan: Any = to_parquet(events.doubled, str(tmp_path / "plan"), compute=False)
+    assert plan.process.columns is None
+    (written,) = to_parquet(events.doubled, str(tmp_path / "out"))
+    assert ak.to_list(ak.from_parquet(written).data) == ak.to_list(_RAW.run * 2)
