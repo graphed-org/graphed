@@ -44,7 +44,7 @@ def test_a_placeholder_crosses_the_wire_as_a_placeholder() -> None:
         ak.to_list(back.junk)
 
 
-def _sum(values: Any) -> tuple[float, ...]:
+def _floats(values: Any) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 
 
@@ -59,7 +59,7 @@ def _zero() -> tuple[float, ...]:
 def _shuffled(source: Any) -> Any:
     plan = shuffle_plan(
         gak.sum(repartition(source, n=2).x),
-        reduce=_sum,
+        reduce=_floats,
         combine=_add,
         empty=_zero,
         steps_per_file=2,

@@ -76,7 +76,6 @@ from ._varied_write import (
 from .backend import AwkwardBackend, AwkwardForm, _canonical, shipped_behavior
 from .functions import fill_none
 from .projection import project_buffers_many
-from .shuffle import _unread
 
 
 def _schema_form(paths: Sequence[str], columns: Sequence[str] | None) -> AwkwardForm:
@@ -134,12 +133,12 @@ class _DatasetLoader:
         # every leaf is the full selection, read as such: a column name may not survive as a path
         if not columns or set(columns) >= set(self.form.columns()):
             return read_parquet_partition(partition, self.columns or None)
-        return _on_form(read_parquet_partition(partition, columns), self.form)
+        return _read_on_touch(partition, columns, self.form)
 
     def projected_columns(self, outputs: Sequence[Array]) -> tuple[str, ...]:
         """Return the leaf columns the outputs' typetracer replay reads from this source.
 
-        A chunk keeps the recorded form (`_on_form`), so a leaf it does not read is never needed:
+        Every recorded field stays in the chunk (`_read_on_touch`), so these are read up front:
         DATA reads a leaf, an offsets-only need its first leaf (parquet stores no offsets alone).
         """
         session = outputs[0].session
@@ -222,7 +221,7 @@ def from_parquet(
     loader = _DatasetLoader(
         paths,
         tuple(columns) if columns else None,
-        _keyed(form.tt.layout.form),
+        _path_keyed(form.tt.layout.form),
         steps_per_file,
         open_files,
     )
@@ -237,41 +236,150 @@ def from_parquet(
     )
 
 
-def _keyed(form: Any) -> Any:
-    """``form`` with a distinct key per buffer, so its placeholders cannot collide."""
-    return ak.to_buffers(form.length_zero_array(), form_key="u{id}")[0]
+def _is_leaf(form: Any) -> bool:
+    return not form.is_record and not hasattr(form, "content")
 
 
-def _widened(narrow: Any, whole: Any) -> Any:
-    """Return layout ``narrow`` with every record field of ``whole``, unread ones placeholders.
-
-    The read's own nodes are kept: its option nodes need not be the recorded ones (an unmasked
-    or sliced bitmask), so their buffers cannot be re-keyed onto the recorded form.
-    """
-    if isinstance(narrow, ak.contents.UnmaskedArray) and not whole.is_option:
-        return _widened(narrow.content, whole)  # a column-selected read wraps records bufferlessly
-    if narrow.is_record:
-        nplike = narrow.backend.nplike
+def _path_keyed(form: Any, path: str = "", depth: int = 0) -> Any:
+    """``form`` keyed by column path, so any field subset of it carries the same keys."""
+    key = f"{path}#{depth}"
+    if form.is_record:
         contents = [
-            _widened(narrow.content(name), whole.content(name))
-            if narrow.has_field(name)
-            else _unread(whole.content(name), narrow.length, nplike)
-            for name in whole.fields
+            _path_keyed(c, f"{path}.{f}" if path else f)
+            for f, c in zip(form.fields, form.contents, strict=True)
         ]
-        return narrow.copy(contents=contents, fields=None if whole.is_tuple else whole.fields)
-    if narrow.is_numpy:
-        return narrow
-    return narrow.copy(content=_widened(narrow.content, whole.content))
+        return form.copy(contents=contents, form_key=key)
+    if _is_leaf(form):
+        return form.copy(form_key=key)
+    return form.copy(content=_path_keyed(form.content, path, depth + 1), form_key=key)
 
 
-def _on_form(chunk: ak.Array, form: Any) -> ak.Array:
-    """Return a column-selected ``chunk`` with every field of the source's ``form``.
+def _under(path: str, columns: Sequence[str]) -> list[str]:
+    return [c for c in columns if not path or c == path or c.startswith(path + ".")]
 
-    Unread buffers are placeholders: an op that looks at which fields exist sees them all, and
-    one that reads an unread buffer raises.
+
+def _kept(form: Any, columns: Sequence[str], path: str = "") -> Any:
+    """``form`` with only the record fields on the way to ``columns``."""
+    if form.is_record:
+        kept = [
+            (f, c, f"{path}.{f}" if path else f)
+            for f, c in zip(form.fields, form.contents, strict=True)
+            if _under(f"{path}.{f}" if path else f, columns)
+        ]
+        return form.copy(
+            fields=[f for f, _, _ in kept], contents=[_kept(c, columns, p) for _, c, p in kept]
+        )
+    return form if _is_leaf(form) else form.copy(content=_kept(form.content, columns, path))
+
+
+def _byte_masked(form: Any) -> Any:
+    """``form`` with each bit mask a byte mask, whose range slice does not read it."""
+    if isinstance(form, ak.forms.BitMaskedForm):
+        content = _byte_masked(form.content)
+        return ak.forms.ByteMaskedForm(
+            "i8", content, form.valid_when, parameters=form.parameters, form_key=form.form_key
+        )
+    if form.is_record:
+        return form.copy(contents=[_byte_masked(c) for c in form.contents])
+    return form if _is_leaf(form) else form.copy(content=_byte_masked(form.content))
+
+
+def _chunk_form(form: Any, columns: Sequence[str], path: str = "") -> Any:
+    """``form`` with every node holding none of ``columns`` byte-masked."""
+    if not _under(path, columns):
+        return _byte_masked(form)
+    if form.is_record:
+        contents = [
+            _chunk_form(c, columns, f"{path}.{f}" if path else f)
+            for f, c in zip(form.fields, form.contents, strict=True)
+        ]
+        return form.copy(contents=contents)
+    return form if _is_leaf(form) else form.copy(content=_chunk_form(form.content, columns, path))
+
+
+def _as_form(layout: Any, form: Any) -> Any:
+    """``layout`` rebuilt with ``form``'s node classes; a read need not keep the recorded ones."""
+    if isinstance(layout, ak.contents.UnmaskedArray) and not form.is_option:
+        layout = layout.content  # a column-selected read wraps records bufferlessly
+    params = form.parameters
+    if isinstance(form, ak.forms.BitMaskedForm | ak.forms.ByteMaskedForm):
+        option = layout if layout.is_option else ak.contents.UnmaskedArray(layout)
+        if isinstance(form, ak.forms.BitMaskedForm):
+            masked = option.to_BitMaskedArray(form.valid_when, form.lsb_order)
+        else:
+            if isinstance(option, ak.contents.BitMaskedArray):
+                option = option.to_ByteMaskedArray()
+            masked = option.to_ByteMaskedArray(form.valid_when)
+        return masked.copy(content=_as_form(masked.content, form.content), parameters=params)
+    if form.is_option:
+        return layout.copy(content=_as_form(layout.content, form.content))
+    if isinstance(form, ak.forms.ListOffsetForm):
+        listed = layout.to_ListOffsetArray64(False)
+        return listed.copy(content=_as_form(listed.content, form.content), parameters=params)
+    if form.is_record:
+        contents = [_as_form(layout.content(f), form.content(f)) for f in form.fields]
+        return ak.contents.RecordArray(contents, form.fields, layout.length, parameters=params)
+    return (
+        layout if _is_leaf(form) else layout.copy(content=_as_form(layout.content, form.content))
+    )
+
+
+def _buffers(layout: Any, form: Any, out: dict[str, Any]) -> dict[str, Any]:
+    """Each buffer of ``layout`` under the key ``ak.from_buffers`` gives it in ``form``."""
+    for name, index in (("mask", "mask"), ("offsets", "offsets"), ("index", "index")):
+        if hasattr(layout, index) and f"{form.form_key}-{name}" in form.expected_from_buffers():
+            out[f"{form.form_key}-{name}"] = np.asarray(getattr(layout, index).data)
+    if form.is_numpy:
+        out[f"{form.form_key}-data"] = np.asarray(layout.data)
+    elif form.is_record:
+        for f in form.fields:
+            _buffers(layout.content(f), form.content(f), out)
+    elif not _is_leaf(form):
+        _buffers(layout.content, form.content, out)
+    return out
+
+
+def _carriers(form: Any, columns: Sequence[str], path: str = "") -> dict[str, str]:
+    """Each buffer key of ``form`` -> the first of ``columns`` under its node, which reads it."""
+    first = min(_under(path, columns))
+    out = {k: first for k in form.expected_from_buffers() if k.startswith(f"{form.form_key}-")}
+    if form.is_record:
+        for f, c in zip(form.fields, form.contents, strict=True):
+            out.update(_carriers(c, columns, f"{path}.{f}" if path else f))
+    elif not _is_leaf(form):
+        out.update(_carriers(form.content, columns, path))
+    return out
+
+
+def _read_on_touch(partition: Partition, columns: Sequence[str], recorded: Any) -> ak.Array:
+    """Read ``columns`` of ``partition`` into the recorded form; another leaf reads when touched.
+
+    A node holding no read column is byte-masked, so slicing rows does not read its mask.
     """
-    layout = _widened(chunk.layout, form)
-    return ak.Array(layout, behavior=chunk.behavior, attrs=chunk.attrs)
+    form = _chunk_form(recorded, columns)
+    dtypes = form.expected_from_buffers()
+
+    @functools.cache
+    def column(name: str) -> dict[str, Any]:
+        kept = _kept(form, [name])
+        return _buffers(_as_form(read_parquet_partition(partition, [name]).layout, kept), kept, {})
+
+    read = read_parquet_partition(partition, columns)
+    kept = _kept(form, columns)
+    container: dict[str, Any] = _buffers(_as_form(read.layout, kept), kept, {})
+    for key, name in _carriers(form, recorded.columns()).items():
+        if key not in container:
+            container[key] = functools.partial(lambda n, k: column(n)[k], name, key)
+    container = {
+        k: v.astype(dtypes[k], copy=False) if isinstance(v, np.ndarray) else _cast(v, dtypes[k])
+        for k, v in container.items()
+    }
+    layout = ak.from_buffers(form, len(read), container, highlevel=False)
+    return ak.Array(layout, behavior=read.behavior, attrs=read.attrs)
+
+
+def _cast(read: Callable[[], Any], dtype: Any) -> Callable[[], Any]:
+    return lambda: read().astype(dtype, copy=False)
 
 
 def read_parquet_partition(partition: Partition, columns: Sequence[str] | None = None) -> ak.Array:

@@ -399,7 +399,7 @@ def _canonical_output_type(spec: object) -> str:
                 )
                 canonical = str(parsed)
         if canonical is None:
-            # length one: a zero-length `U` array raises on the awkward 2.6 floor
+            # length one: a zero-length `U` array raises on awkward 2.6
             canonical = str(
                 ak.from_numpy(np.zeros(1, dtype=np.dtype(cast("Any", s)))).type.content
             )

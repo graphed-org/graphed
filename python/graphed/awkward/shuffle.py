@@ -58,8 +58,9 @@ def partition(
     return tuple(block[dest == d] for d in range(parts))
 
 
-def _unread(form: Any, length: int, nplike: Any) -> Any:
-    """``length`` rows of ``form`` with every buffer a placeholder."""
+def _unread(layout: Any, length: int) -> Any:
+    """``length`` rows of ``layout``'s form with every buffer a placeholder."""
+    form, nplike = layout.form, layout.backend.nplike
     placeholders = {
         key: ak.typetracer.PlaceholderArray(nplike, (ak.typetracer.unknown_length,), dtype)
         for key, dtype in form.expected_from_buffers().items()
@@ -69,12 +70,6 @@ def _unread(form: Any, length: int, nplike: Any) -> Any:
 
 def _is_placeholder(buffer: Any) -> bool:
     return isinstance(buffer, ak.typetracer.PlaceholderArray)
-
-
-def _mask_unread(layout: Any) -> bool:
-    if isinstance(layout, (ak.contents.ByteMaskedArray, ak.contents.BitMaskedArray)):
-        return _is_placeholder(layout.mask.data)
-    return bool(layout.is_indexed) and _is_placeholder(layout.index.data)
 
 
 def _is_read(layout: Any) -> bool:
@@ -129,15 +124,12 @@ def _joined(parts: list[Any]) -> Any:
             content=_joined([p.content[: p.length * p.size] for p in parts]),
             zeros_length=length,
         )
-    if all(isinstance(p, ak.contents.UnmaskedArray) for p in parts):
-        return head.copy(content=_joined([p.content for p in parts]))
-    # parquet reads of one dataset may mix option classes (a part without nulls reads unmasked)
-    if (
-        head.is_option
-        and not all(p.is_indexed for p in parts)
-        and not any(map(_mask_unread, parts))
+    if isinstance(head, (ak.contents.ByteMaskedArray, ak.contents.BitMaskedArray)) and not any(
+        _is_placeholder(p.mask.data) for p in parts
     ):
         return _joined([p.to_IndexedOptionArray64() for p in parts])
+    if isinstance(head, ak.contents.UnmaskedArray):
+        return head.copy(content=_joined([p.content for p in parts]))
     if head.is_union and not any(
         _is_placeholder(p.tags.data) or _is_placeholder(p.index.data) for p in parts
     ):
@@ -165,7 +157,7 @@ def _joined(parts: list[Any]) -> Any:
             index=ak.index.Index64(np.concatenate(rebased)),
             content=_joined([p.content for p in parts]),
         )
-    return _unread(head.form, length, head.backend.nplike)
+    return _unread(head, length)
 
 
 def concat(blocks: Sequence[ak.Array]) -> ak.Array:
@@ -194,12 +186,11 @@ def estimated_bytes(block_or_form: object) -> int:
 
 
 def to_wire(block: ak.Array) -> bytes:
-    """Serialize deterministically via ``ak.to_buffers`` (form + raw buffers).
+    """Serialize deterministically via ``ak.to_buffers``: the form, read buffers, and placeholders.
 
-    The bytes are content-addressed.
+    An unread buffer crosses as its placeholder, so the receiver still holds the full form.
     """
     form, length, container = ak.to_buffers(block)
-    # an unread buffer crosses as its placeholder, so the receiver still holds the full form
     packed = {k: v if _is_placeholder(v) else np.asarray(v) for k, v in container.items()}
     return pickle.dumps((ordered_form(form).to_dict(), int(length), packed), protocol=5)
 

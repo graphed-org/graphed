@@ -1,0 +1,205 @@
+"""A projected parquet chunk reads its columns up front, and another leaf when touched."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import awkward as ak
+import numpy as np
+import pytest
+
+import graphed
+from graphed.awkward import AwkwardBackend, from_awkward, from_parquet, gak, to_parquet
+from graphed.awkward import io as gio
+from graphed.session import Session
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+
+def _schema(nullable: bool) -> Any:
+    def field(name: str, kind: Any) -> Any:
+        return pa.field(name, kind, nullable)
+
+    jet = pa.struct(
+        [field("pt", pa.float64()), field("eta", pa.float64()), field("tag", pa.int64())]
+    )
+    return pa.schema(
+        [
+            field("run", pa.int64()),
+            field("MET_pt", pa.float64()),
+            field("x", pa.float64()),
+            field("Jet", pa.list_(field("item", jet))),
+            field("junk", pa.float64()),
+        ]
+    )
+
+
+def _rows(lo: int, nulls: bool) -> list[dict[str, Any]]:
+    return [
+        {
+            "run": i + lo,
+            "MET_pt": i * 10.0 + lo,
+            "x": None if (nulls and i % 2) else float(i + lo),
+            "Jet": [
+                {"pt": 40.0 + i + lo, "eta": 0.1 * i, "tag": None if (nulls and i == 2) else i}
+            ]
+            * (i % 3),
+            "junk": i * 1.0,
+        }
+        for i in range(6)
+    ]
+
+
+@pytest.fixture(params=[True, False], ids=["nullable", "required"])
+def files(request: pytest.FixtureRequest, tmp_path: Path) -> list[str]:
+    nullable = request.param
+    paths = []
+    for k, lo in enumerate((0, 100)):  # the second file holds no nulls
+        paths.append(str(tmp_path / f"e-{k}.parquet"))
+        table = pa.Table.from_pylist(_rows(lo, nullable and k == 0), schema=_schema(nullable))
+        pq.write_table(table, paths[-1])
+    return paths
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...] | None]:
+    log: list[tuple[str, ...] | None] = []
+    read = gio.read_parquet_partition
+
+    def logged(partition: Any, columns: Any = None) -> ak.Array:
+        log.append(tuple(columns) if columns else None)
+        return read(partition, columns)
+
+    monkeypatch.setattr(gio, "read_parquet_partition", logged)
+    return log
+
+
+_CASES: dict[str, tuple[Callable[[Any], Any], tuple[str, ...]]] = {
+    "a mask": (lambda e: e[e.MET_pt > 15].Jet.pt, ("Jet.pt", "MET_pt")),
+    "without_field": (lambda e: gak.without_field(e, "junk").Jet.pt, ("Jet.pt",)),
+    "without_field of an option": (lambda e: gak.without_field(e, "x").Jet.pt, ("Jet.pt",)),
+    "with_field": (lambda e: gak.with_field(e, e.MET_pt * 2, "y").Jet.pt, ("Jet.pt", "MET_pt")),
+    "a zip of the record": (
+        lambda e: gak.zip({"ev": e, "w": e.run}, depth_limit=1).ev.Jet.pt,
+        ("Jet.pt",),
+    ),
+    "a field list": (lambda e: e[["Jet", "run"]].Jet.pt, ("Jet.pt",)),
+    "a nested without_field": (lambda e: gak.without_field(e.Jet, "tag").pt, ("Jet.pt",)),
+    "a nested with_field": (
+        lambda e: gak.with_field(e.Jet, e.Jet.pt * 2, "pt2").eta,
+        ("Jet.eta", "Jet.pt"),
+    ),
+    "is_none of a record": (lambda e: gak.is_none(e.Jet, axis=1), ("Jet.eta",)),
+    "broadcast of a record": (
+        lambda e: gak.broadcast_arrays(e.Jet, e.Jet.pt)[0].eta,
+        ("Jet.eta",),
+    ),
+}
+
+
+def _eager(files: list[str], build: Callable[[Any], Any]) -> Any:
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    return ak.to_list(
+        graphed.materialize(build(from_awkward("r", whole, session=Session(AwkwardBackend()))))
+    )
+
+
+@pytest.mark.parametrize("case", [*_CASES, "a row slice"])
+def test_a_value_equals_eager(files: list[str], case: str) -> None:
+    build = _CASES[case][0] if case in _CASES else (lambda e: e[1:4].Jet.pt)
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    assert ak.to_list(graphed.materialize(build(events))) == _eager(files, build)
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_a_write_reads_its_columns_up_front_and_nothing_on_touch(
+    files: list[str], reads: list[tuple[str, ...] | None], tmp_path: Path, case: str
+) -> None:
+    build, columns = _CASES[case]
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    nullable = ak.from_parquet(files[0]).run.layout.is_option
+    up_front = _up_front(case, columns, nullable)
+    written = to_parquet(build(events), str(tmp_path / "out"))
+    assert ak.to_list(ak.concatenate([ak.from_parquet(w) for w in written])) == ak.to_list(
+        _written(files, build)
+    )
+    assert reads == [up_front, up_front]
+
+
+def _up_front(case: str, columns: tuple[str, ...], nullable: bool) -> tuple[str, ...]:
+    # the typetracer reads an option node's mask through the first leaf under it
+    widened = {
+        "a zip of the record": ("Jet.pt", "MET_pt", "junk", "run", "x"),
+        "a nested with_field": ("Jet.eta", "Jet.pt", "Jet.tag"),
+        "broadcast of a record": ("Jet.eta", "Jet.pt", "Jet.tag"),
+    }
+    return widened.get(case, columns) if nullable else columns
+
+
+def _written(files: list[str], build: Callable[[Any], Any]) -> ak.Array:
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    value = graphed.materialize(build(from_awkward("r", whole, session=Session(AwkwardBackend()))))
+    return value if value.fields else ak.Array({"data": value})
+
+
+def _chunk(files: list[str], columns: tuple[str, ...]) -> ak.Array:
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    loader: Any = events.session.sources()[events.node_id]
+    return loader.read_partition(loader.partitions(1)[0], columns, None)
+
+
+_SLICES: dict[str, Callable[[ak.Array], object]] = {
+    "a row slice": lambda c: c[1:4],
+    "an empty row slice": lambda c: AwkwardBackend().slice_rows(c, 0, 0),
+    "slice_rows": lambda c: AwkwardBackend().slice_rows(c, 1, 4),
+    "partition": lambda c: AwkwardBackend().partition(c, "MET_pt", 2),
+    "a boolean mask": lambda c: c[np.arange(6) % 2 == 0],
+}
+
+
+@pytest.mark.parametrize("op", list(_SLICES))
+def test_selecting_rows_reads_no_unread_column(
+    files: list[str], reads: list[tuple[str, ...] | None], op: str
+) -> None:
+    chunk = _chunk(files, ("MET_pt",))
+    _SLICES[op](chunk)
+    assert reads == [("MET_pt",)]
+
+
+def test_an_unread_column_is_read_when_touched(
+    files: list[str], reads: list[tuple[str, ...] | None]
+) -> None:
+    chunk = _chunk(files, ("MET_pt",))
+    eager = ak.from_parquet(files[0])
+    assert chunk.fields == eager.fields
+    assert ak.to_list(chunk.junk) == ak.to_list(eager.junk)
+    assert reads == [("MET_pt",), ("junk",)]
+    assert ak.to_list(chunk.Jet.tag) == ak.to_list(eager.Jet.tag)
+    # the list's offsets come with the first leaf under it
+    assert reads == [("MET_pt",), ("junk",), ("Jet.eta",), ("Jet.tag",)]
+
+
+def test_a_dictionary_and_a_fixed_size_column_read_narrowed_and_on_touch(
+    tmp_path: Path, reads: list[tuple[str, ...] | None]
+) -> None:
+    table = pa.table(
+        {
+            "c": pa.array(["a", "b", None, "a"]).dictionary_encode(),
+            "r": pa.array([1, 2, 3, 4]),
+            "fx": pa.array([[1, 2], [3, 4], None, [5, 6]], type=pa.list_(pa.int64(), 2)),
+        }
+    )
+    pq.write_table(table, tmp_path / "x.parquet")
+    events = from_parquet("e", str(tmp_path / "x.parquet"), session=Session(AwkwardBackend()))
+    eager = ak.from_parquet(tmp_path / "x.parquet")
+    cut = eager[eager.r > 1]
+    assert ak.to_list(graphed.materialize(events[events.r > 1].c)) == ak.to_list(cut.c)
+    assert ak.to_list(graphed.materialize(events[events.r > 1].fx)) == ak.to_list(cut.fx)
+    del reads[:]
+    loader: Any = events.session.sources()[events.node_id]
+    chunk = loader.read_partition(loader.partitions(1)[0], ("r",), None)
+    assert ak.to_list(chunk.c) == ak.to_list(eager.c)
+    assert reads == [("r",), ("c",)]

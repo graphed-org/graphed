@@ -162,7 +162,9 @@ def read_columns(
     selection) for a source that declares no ``projected_columns``; a source that declares one,
     such as ``graphed.awkward.from_parquet`` or ``uproot.graphed``, is passed its own answer
     instead. The dask-awkward ``necessary_columns`` analogue for graphed plans;
-    backend-agnostic, using only the generic ``session.walk`` graph traversal.
+    backend-agnostic, using the generic ``session.walk`` graph traversal and, when the backend has
+    one, its ``attribute_kind`` hook: a ``field`` op it does not classify as a column (a behavior
+    property) also returns ``None``.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the
     ``None`` a conservative member reports dominates it.
@@ -194,12 +196,25 @@ def read_columns(
                 for x in ins
             )
 
+        kind_of = getattr(array.session.backend, "attribute_kind", None)
+
+        def is_column(field: str) -> bool:
+            if kind_of is None:
+                return True
+            try:
+                return bool(kind_of(array.session.form_of(source_nid), field) == "field")
+            except AttributeError:  # a behavior __getattr__ resolves it only at run time
+                return False
+
         def on_op(
             _nid: int, name: str, ins: list[object], params: Mapping[str, ParamValue]
         ) -> object:
             nonlocal conservative
             if reads_source(ins):
-                if name == "field":
+                # a behavior property on the record is not a column, and may read any of them
+                if name == "field" and not is_column(str(params["field"])):
+                    conservative = True
+                elif name == "field":
                     needed.add(str(params["field"]))
                 elif name == "fields":
                     needed.update(f for f in str(params["fields"]).split(",") if f)
