@@ -1,0 +1,10 @@
+.. under: 0.0.13 (unreleased)
+
+* ``graphed.awkward.from_parquet`` reads only the columns a graph uses, also after a mask,
+  ``with_field``, ``without_field``, a zip or a slice of the record; before, some of these read every
+  column and others dropped fields a behavior or a write still looked at, giving wrong values or an
+  error. Every recorded field stays present in a chunk; reading one that was not read raises
+  (#369, #370, #374, #375).
+* ``repartition`` of an ``uproot.graphed`` source no longer fails with ``RuntimeError:
+  PlaceholderArray ... should never have been encountered``; an exchange now carries unread
+  columns as placeholders (#376).
