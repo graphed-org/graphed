@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import glob
 import hashlib
 import importlib.metadata
 import json
@@ -371,7 +372,9 @@ def _reporting(
     """
     layout: Any = session.form_of(nid).tt.layout  # type: ignore[attr-defined]
     if columns is not None:
-        narrowed = layout.form.select_columns(list(columns))
+        # escaped: a column name is literal, never a glob or brace pattern
+        escaped = [glob.escape(c) for c in columns]
+        narrowed = layout.form.select_columns(escaped, expand_braces=False)
         layout = ak.typetracer.typetracer_from_form(narrowed, highlevel=False)
     form = layout.form_with_key(form_key=key)
     layout, report = ak.typetracer.typetracer_with_report(form, highlevel=False)
@@ -544,13 +547,19 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     return result
 
 
-def _behaved_records(form: Any, behaved: set[str]) -> Iterator[set[str]]:
-    """Yield the fields of each record at any depth of ``form`` whose name has a behavior."""
-    if isinstance(form, ak.forms.RecordForm) and form.parameters.get("__record__") in behaved:
-        yield set(form.fields)
+def _behaved_records(form: Any, behaved: set[str], inside: bool = False) -> Iterator[set[str]]:
+    """Yield the fields of each record at any depth of ``form`` behavior code can see.
+
+    That is every record at or below one whose name has a behavior, or every record when
+    ``inside``.
+    """
+    if isinstance(form, ak.forms.RecordForm):
+        inside = inside or form.parameters.get("__record__") in behaved
+        if inside:
+            yield set(form.fields)
     for content in getattr(form, "contents", None) or [getattr(form, "content", None)]:
         if content is not None:
-            yield from _behaved_records(content, behaved)
+            yield from _behaved_records(content, behaved, inside)
 
 
 def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
@@ -564,28 +573,31 @@ def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
     keys = [*ak.behavior, *(backend._behavior or {})]
     behaved = {k for key in keys for k in (key if isinstance(key, tuple) else (key,))}
     names: set[str] = set()
-    seen: list[int] = []
+    seen: list[tuple[int, bool]] = []
 
     def on_op(nid: int, name: str, _ins: list[object], params: Mapping[str, Any]) -> object:
         if name == "field":
             names.add(str(params["field"]))
         elif name == "fields":
             names.update(f for f in str(params["fields"]).split(",") if f)
-        seen.append(nid)
+        elif name == "method":  # a behavior method sees every record it is given
+            with session._lock:
+                seen.extend((i, True) for i in session._inputs_of(nid))
+        seen.append((nid, False))
         return None
 
     def on_node(nid: int, *_: object) -> object:
-        seen.append(nid)
+        seen.append((nid, False))
         return None
 
     memo: dict[int, object] = {}
     for array in arrays:
         session.walk(array, source=on_node, op=on_op, external=on_node, memo=memo)
-    for nid in seen:
+    for nid, inside in seen:
         tt = getattr(session.form_of(nid), "tt", None)
         layout = getattr(tt, "layout", None)
         form = getattr(getattr(layout, "array", layout), "form", None)
-        if any(fields & top for fields in _behaved_records(form, behaved)):
+        if any(fields & top for fields in _behaved_records(form, behaved, inside)):
             return None
     return names
 

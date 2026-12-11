@@ -11,6 +11,7 @@ import pytest
 
 import graphed
 from graphed.awkward import AwkwardBackend, from_awkward, from_parquet, gak
+from graphed.awkward.projection import _reporting
 from graphed.core.execution import SequentialRunner
 from graphed.session import Session
 
@@ -179,14 +180,14 @@ _BEHAVED = {
 }
 
 
-def _behaved_events(tmp_path: Path, behavior: Any) -> Any:
-    ak.to_parquet(_NAMED, tmp_path / "ev.parquet")
+def _behaved_events(tmp_path: Path, behavior: Any, data: Any = _NAMED) -> Any:
+    ak.to_parquet(data, tmp_path / "ev.parquet")
     session = Session(AwkwardBackend(behavior=behavior))
     return from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
 
 
-def _whole(build: Any, behavior: Any) -> Any:
-    whole = from_awkward("ref", _NAMED, session=Session(AwkwardBackend(behavior=behavior)))
+def _whole(build: Any, behavior: Any, data: Any = _NAMED) -> Any:
+    whole = from_awkward("ref", data, session=Session(AwkwardBackend(behavior=behavior)))
     return ak.to_list(graphed.materialize(build(whole)))
 
 
@@ -208,3 +209,33 @@ def test_behavior_on_a_sub_record_still_narrows(tmp_path: Path) -> None:
     assert ak.to_list(graphed.materialize(out)) == _whole(
         lambda e: e[e.MET_pt > 15].Jet.boosted, behavior
     )
+
+
+_UNNAMED = ak.Array({**{f: _RAW[f] for f in ("run", "MET_pt", "junk")}, "Jet": _NAMED.Jet})
+_REACHED = {
+    "a behaved record around it": (
+        lambda e: gak.zip({"ev": e[e.MET_pt > 15]}, depth_limit=1, with_name="Outer").weight,
+        {("*", "Outer"): _OuterChecks},
+    ),
+    "a behaved method given it": (
+        lambda e: e[e.MET_pt > 15].Jet.against(e[e.MET_pt > 15]),
+        {("*", "Jet"): _JetChecks},
+    ),
+}
+
+
+@pytest.mark.parametrize(("build", "behavior"), _REACHED.values(), ids=_REACHED)
+def test_behavior_reaching_an_unnamed_record_reads_every_column(
+    tmp_path: Path, build: Any, behavior: Any
+) -> None:
+    events = _behaved_events(tmp_path, behavior, _UNNAMED)
+    out = build(events)
+    assert graphed.read_columns(out, events.node_id) is None
+    assert ak.to_list(graphed.materialize(out)) == _whole(build, behavior, _UNNAMED)
+
+
+def test_a_narrowed_replay_takes_column_names_literally() -> None:
+    data = ak.Array([{"x": 1, "xy": 2, "a[1]": 3, "a1": 4, "{b,c}": 5, "b": 6}])
+    e = from_awkward("ev", data, session=Session(AwkwardBackend()))
+    tracer, _, _ = _reporting(e.session, e.node_id, "k{id}", ["x*", "a[1]", "{b,c}"])
+    assert tracer.fields == ["a[1]", "{b,c}"]
