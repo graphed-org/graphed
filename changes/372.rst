@@ -1,0 +1,8 @@
+.. under: 0.0.13 (unreleased)
+
+* A field taken after filtering, slicing, masking, zipping or joining the whole record —
+  ``events[mask].Jet.pt`` — no longer reads every column of a ``from_parquet`` source (or any other
+  awkward source that does not declare its own read list); it reads the columns it uses, as
+  ``events.Jet.pt[mask]`` already did, in plans, ``graphed.materialize`` and ``graphed.head``. A look
+  at the whole record, and any graph where a record carrying a behavior holds the source's fields,
+  still reads every column (#372).
