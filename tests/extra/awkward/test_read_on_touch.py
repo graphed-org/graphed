@@ -13,6 +13,7 @@ import pytest
 import graphed
 from graphed.awkward import AwkwardBackend, from_awkward, from_parquet, gak, to_parquet
 from graphed.awkward import io as gio
+from graphed.awkward import shuffle as gshuffle
 from graphed.session import Session
 
 pa = pytest.importorskip("pyarrow")
@@ -203,3 +204,9 @@ def test_a_dictionary_and_a_fixed_size_column_read_narrowed_and_on_touch(
     chunk = loader.read_partition(loader.partitions(1)[0], ("r",), None)
     assert ak.to_list(chunk.c) == ak.to_list(eager.c)
     assert reads == [("r",), ("c",)]
+
+
+@pytest.mark.parametrize("files", [False], ids=["required"], indirect=True)
+def test_a_chunk_with_unread_columns_is_sized_as_read_in_full(files: list[str]) -> None:
+    full = _chunk(files, ())
+    assert gshuffle.estimated_bytes(_chunk(files, ("MET_pt",))) == full.nbytes

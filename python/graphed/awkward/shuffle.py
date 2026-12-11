@@ -182,6 +182,9 @@ def slice_rows(block: ak.Array, start: int, stop: int) -> ak.Array:
 
 def estimated_bytes(block_or_form: object) -> int:
     """Measured buffer bytes (NOT entry count — jagged bytes are not a function of #rows)."""
+    if isinstance(block_or_form, ak.Array):
+        # a block crosses the wire whole, so its unread columns count
+        block_or_form = ak.materialize(block_or_form)
     return int(getattr(block_or_form, "nbytes", 0))
 
 
