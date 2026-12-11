@@ -161,7 +161,9 @@ def read_columns(
     This is the read set the compiled-IR *evaluation* needs — every field the IR replays must exist
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
     ``PartitionedSource.read_partition(partition, columns, ...)`` (``None`` reads the source's full
-    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans.
+    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans. A ``field`` op
+    the backend's ``attribute_kind`` hook does not classify as a column (a behavior property)
+    answers ``None``.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the
     ``None`` a conservative member reports dominates it.
@@ -184,9 +186,11 @@ def read_columns(
 
     sentinel = object()
 
-    def one(array: Array) -> tuple[str, ...] | None:
+    def one(array: Array) -> tuple[tuple[str, ...] | None, bool]:
+        """Return the graph's read list and whether a backend report may narrow a ``None``."""
         needed: set[str] = set()
         conservative = False
+        opaque = False
 
         def on_source(nid: int) -> object:
             return (sentinel, nid)
@@ -197,12 +201,25 @@ def read_columns(
                 for x in ins
             )
 
+        kind_of = getattr(array.session.backend, "attribute_kind", None)
+
+        def is_column(field: str) -> bool:
+            if kind_of is None:
+                return True
+            try:
+                return bool(kind_of(array.session.form_of(source_nid), field) == "field")
+            except AttributeError:  # a behavior __getattr__ resolves it only at run time
+                return False
+
         def on_op(
             _nid: int, name: str, ins: list[object], params: Mapping[str, ParamValue]
         ) -> object:
-            nonlocal conservative
+            nonlocal conservative, opaque
             if reads_source(ins):
-                if name == "field":
+                # a behavior property on the record is not a column, and may read any of them
+                if name == "field" and not is_column(str(params["field"])):
+                    opaque = True
+                elif name == "field":
                     needed.add(str(params["field"]))
                 elif name == "fields":
                     needed.update(f for f in str(params["fields"]).split(",") if f)
@@ -224,17 +241,18 @@ def read_columns(
 
         array.session.walk(array, source=on_source, op=on_op, external=on_external)
         # whole-record consumption or a bare source read -> read all
-        if conservative or not needed:
-            return None
-        return tuple(sorted(needed))
+        if opaque or conservative or not needed:
+            return None, not opaque
+        return tuple(sorted(needed)), False
 
     # PER graph, so a conservative one dominates the union rather than being masked by a sibling
     # that happens to narrow: reading a subset for one output still reads the whole record.
     reading = [m for m in members if source_nid in m.session.reachable_sources(m.node_id)]
-    answers = [one(member) for member in reading]
+    walked = [one(member) for member in reading]
+    answers = [answer for answer, _ in walked]
     gave_up: dict[int, list[int]] = {}
     for i, member in enumerate(reading):
-        if answers[i] is None:
+        if walked[i][1]:  # a behavior property's None stands: its code may read any column
             gave_up.setdefault(id(member.session), []).append(i)
     for at in gave_up.values():
         refine = getattr(reading[at[0]].session.backend, "read_fields", None)
