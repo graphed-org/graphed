@@ -93,10 +93,10 @@ What the line can say:
   raises.
 * ``not shown: reads every column of 'Events'`` — the value needs every column of a source, such as
   the whole ``events`` record, which costs seconds to read; ``graphed.head(x)`` reads it anyway.
-  On a ``graphed.awkward.from_parquet`` source, a cut of the whole record and every field taken
-  from it, such as ``events[mask]`` and ``events[mask].Jet.pt``, are not shown either
-  (`#369 <https://github.com/graphed-org/graphed/issues/369>`__); take the field first,
-  ``events.Jet.pt[mask]``, and it is. Sources from ``uproot.graphed`` and coffea are not affected.
+  A field taken after a cut of the whole record, such as ``events[mask].Jet.pt``, is shown; the cut
+  record itself, ``events[mask]``, is not, nor is a graph that cannot run without a field it does
+  not read (``gak.without_field(events, "junk").Jet.pt``) or one where behavior code can see the
+  source's fields.
   ``not shown: reads 'x' whole`` names a source that is not read in partitions.
 
 A Varied array shows its nominal universe and names how to see another.
