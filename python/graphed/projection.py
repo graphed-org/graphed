@@ -195,12 +195,8 @@ def read_columns(
         kind_of = getattr(array.session.backend, "attribute_kind", None)
 
         def is_property(field: str) -> bool:
-            if kind_of is None:
-                return False
-            try:
-                return bool(kind_of(array.session.form_of(source_nid), field) == "property")
-            except AttributeError:  # an unresolved name is left to fail at evaluation
-                return False
+            form = array.session.form_of(source_nid)
+            return kind_of is not None and bool(kind_of(form, field) == "property")
 
         def on_op(
             _nid: int, name: str, ins: list[object], params: Mapping[str, ParamValue]
