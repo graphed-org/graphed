@@ -232,10 +232,13 @@ def read_columns(
     # that happens to narrow: reading a subset for one output still reads the whole record.
     reading = [m for m in members if source_nid in m.session.reachable_sources(m.node_id)]
     answers = [one(member) for member in reading]
-    for session in {id(m.session): m.session for m in reading}.values():
-        refine = getattr(session.backend, "read_fields", None)
-        at = [i for i, m in enumerate(reading) if answers[i] is None and m.session is session]
-        if at and callable(refine):  # one backend report for every graph syntax gave up on
+    gave_up: dict[int, list[int]] = {}
+    for i, member in enumerate(reading):
+        if answers[i] is None:
+            gave_up.setdefault(id(member.session), []).append(i)
+    for at in gave_up.values():
+        refine = getattr(reading[at[0]].session.backend, "read_fields", None)
+        if callable(refine):  # one backend report for every graph syntax gave up on
             refined = refine([reading[i] for i in at], source_nid)
             for i in at:
                 answers[i] = refined

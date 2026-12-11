@@ -569,8 +569,8 @@ def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
     it can test which of them are present without reading any.
     """
     session = arrays[0].session
-    backend: Any = session.backend
-    keys = [*ak.behavior, *(backend._behavior or {})]
+    assert isinstance(session.backend, _backend.AwkwardBackend)  # this backend recorded them
+    keys = list(session.backend.behavior_in_effect())
     behaved = {k for key in keys for k in (key if isinstance(key, tuple) else (key,))}
     names: set[str] = set()
     seen: list[tuple[int, bool]] = []
@@ -593,6 +593,8 @@ def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
     memo: dict[int, object] = {}
     for array in arrays:
         session.walk(array, source=on_node, op=on_op, external=on_node, memo=memo)
+    if not top:
+        return names
     for nid, inside in seen:
         tt = getattr(session.form_of(nid), "tt", None)
         layout = getattr(tt, "layout", None)
