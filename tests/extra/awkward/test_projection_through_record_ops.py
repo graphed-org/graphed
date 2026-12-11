@@ -134,8 +134,26 @@ class _JetChecks(ak.Array):  # type: ignore[misc]
     def boosted(self) -> Any:
         return self.pt * (2 if "eta" in self.fields else 1)
 
+    def against(self, event: Any) -> Any:
+        return self.pt * (2 if "junk" in event.fields else 1)
 
-_BEHAVIOR: Any = {("*", "Event"): _Checks, ("*", "Jet"): _JetChecks}
+
+class _OuterChecks(ak.Array):  # type: ignore[misc]
+    @property
+    def weight(self) -> Any:
+        return self.ev.MET_pt * (2 if "junk" in self.ev.fields else 1)
+
+
+def _add_events(a: Any, b: Any) -> Any:
+    return a.MET_pt * (2 if "junk" in a.fields else 1) + b.MET_pt
+
+
+_BEHAVIOR: Any = {
+    ("*", "Event"): _Checks,
+    ("*", "Jet"): _JetChecks,
+    ("*", "Outer"): _OuterChecks,
+    (np.add, "Event", "Event"): _add_events,
+}
 _NAMED = ak.with_name(
     ak.Array(
         {**{f: _RAW[f] for f in ("run", "MET_pt", "junk")}, "Jet": ak.with_name(_RAW.Jet, "Jet")}
@@ -143,21 +161,42 @@ _NAMED = ak.with_name(
     "Event",
 )
 _BEHAVED = {
-    "a property": (lambda e: e[e.MET_pt > 15].weight, None),
-    "a method": (lambda e: e[e.MET_pt > 15].scaled(), None),
-    "a sub-record property": (lambda e: e[e.MET_pt > 15].Jet.boosted, ("Jet", "MET_pt")),
+    "a property": lambda e: e[e.MET_pt > 15].weight,
+    "a method": lambda e: e[e.MET_pt > 15].scaled(),
+    "a method given the record": lambda e: e[e.MET_pt > 15].Jet.against(e[e.MET_pt > 15]),
+    "a record nested in a zip": lambda e: (
+        gak.zip({"ev": e[e.MET_pt > 15]}, depth_limit=1, with_name="Outer").weight
+    ),
+    "a ufunc override": lambda e: e[e.MET_pt > 15] + e[e.MET_pt > 15],
 }
 
 
-@pytest.mark.parametrize(("build", "columns"), _BEHAVED.values(), ids=_BEHAVED)
-def test_a_behavior_that_sees_the_record_s_fields_reads_them_all(
-    tmp_path: Path, build: Any, columns: tuple[str, ...] | None
-) -> None:
+def _behaved_events(tmp_path: Path, behavior: Any) -> Any:
     ak.to_parquet(_NAMED, tmp_path / "ev.parquet")
-    session = Session(AwkwardBackend(behavior=_BEHAVIOR))
-    events = from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
+    session = Session(AwkwardBackend(behavior=behavior))
+    return from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
+
+
+def _whole(build: Any, behavior: Any) -> Any:
+    whole = from_awkward("ref", _NAMED, session=Session(AwkwardBackend(behavior=behavior)))
+    return ak.to_list(graphed.materialize(build(whole)))
+
+
+@pytest.mark.parametrize("build", _BEHAVED.values(), ids=_BEHAVED)
+def test_behavior_on_a_record_holding_source_fields_reads_every_column(
+    tmp_path: Path, build: Any
+) -> None:
+    events = _behaved_events(tmp_path, _BEHAVIOR)
     out = build(events)
-    assert graphed.read_columns(out, events.node_id) == columns
-    assert ak.to_list(graphed.materialize(out)) == ak.to_list(
-        build(ak.Array(_NAMED, behavior=_BEHAVIOR))
+    assert graphed.read_columns(out, events.node_id) is None
+    assert ak.to_list(graphed.materialize(out)) == _whole(build, _BEHAVIOR)
+
+
+def test_behavior_on_a_sub_record_still_narrows(tmp_path: Path) -> None:
+    behavior = {("*", "Jet"): _JetChecks}
+    events = _behaved_events(tmp_path, behavior)
+    out = events[events.MET_pt > 15].Jet.boosted
+    assert graphed.read_columns(out, events.node_id) == ("Jet", "MET_pt")
+    assert ak.to_list(graphed.materialize(out)) == _whole(
+        lambda e: e[e.MET_pt > 15].Jet.boosted, behavior
     )

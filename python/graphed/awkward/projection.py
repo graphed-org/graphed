@@ -29,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import awkward as ak
 import numpy as np
@@ -527,35 +527,50 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     return result
 
 
+def _behaved_records(form: Any, behaved: set[str]) -> Iterator[set[str]]:
+    """Yield the fields of each record at any depth of ``form`` whose name has a behavior."""
+    if isinstance(form, ak.forms.RecordForm) and form.parameters.get("__record__") in behaved:
+        yield set(form.fields)
+    for content in getattr(form, "contents", None) or [getattr(form, "content", None)]:
+        if content is not None:
+            yield from _behaved_records(content, behaved)
+
+
 def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
     """Return every field name the arrays' graphs access.
 
-    ``None`` when a behavior property or method runs on a record holding fields of ``top``: it can
-    test which of them are present without reading any.
+    ``None`` when a value in them holds a behaved record with fields of ``top``: behavior code on
+    it can test which of them are present without reading any.
     """
     session = arrays[0].session
+    backend: Any = session.backend
+    keys = [*ak.behavior, *(backend._behavior or {})]
+    behaved = {k for key in keys for k in (key if isinstance(key, tuple) else (key,))}
     names: set[str] = set()
-    behaves = False
+    seen: list[int] = []
 
-    def on_op(nid: int, name: str, ins: list[object], params: Mapping[str, Any]) -> object:
-        nonlocal behaves
-        tt = getattr(session.form_of(cast("int", ins[0])), "tt", None) if ins else None
-        given = set(getattr(tt, "fields", None) or ())
+    def on_op(nid: int, name: str, _ins: list[object], params: Mapping[str, Any]) -> object:
         if name == "field":
-            names.add(field := str(params["field"]))
-            behaves |= field not in given and bool(given & top)
+            names.add(str(params["field"]))
         elif name == "fields":
             names.update(f for f in str(params["fields"]).split(",") if f)
-        elif name == "method":
-            behaves |= bool(given & top)
-        return nid
+        seen.append(nid)
+        return None
+
+    def on_node(nid: int, *_: object) -> object:
+        seen.append(nid)
+        return None
 
     memo: dict[int, object] = {}
     for array in arrays:
-        session.walk(
-            array, source=lambda nid: nid, op=on_op, external=lambda nid, *_: nid, memo=memo
-        )
-    return None if behaves else names
+        session.walk(array, source=on_node, op=on_op, external=on_node, memo=memo)
+    for nid in seen:
+        tt = getattr(session.form_of(nid), "tt", None)
+        layout = getattr(tt, "layout", None)
+        form = getattr(getattr(layout, "array", layout), "form", None)
+        if any(fields & top for fields in _behaved_records(form, behaved)):
+            return None
+    return names
 
 
 def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
