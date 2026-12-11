@@ -146,8 +146,20 @@ class Varied(Deferred):
         return expand(lambda member: getattr(member, name), (self,), {})
 
     def __repr__(self) -> str:
-        """Show the labels this container carries."""
-        return f"Varied(labels={list(self._members)})"
+        """Show the labels this container carries; with the preview on, nominal's first rows."""
+        text = f"Varied(labels={list(self._members)})"
+        nominal = self._members["nominal"]
+        look = nominal.session._preview if isinstance(nominal, Array) else None
+        lines = None if look is None else look.lines(nominal)
+        if lines is None:
+            return text
+        other = next((label for label in self._members if label != "nominal"), None)
+        hint = (
+            []
+            if other is None
+            else [f"  other universes: graphed.systematics.universe(v, {other!r})"]
+        )
+        return "\n".join([text, *lines, *hint])
 
 
 # ---- what other modules read of a container -------------------------------------------------
