@@ -118,3 +118,46 @@ def test_a_field_after_a_join_reads_only_the_columns_it_needs(tmp_path: Path) ->
     out = joined.MET_pt * joined.w
     assert graphed.read_columns(out, ev.node_id) == ("Jet", "MET_pt")
     assert ak.to_list(graphed.materialize(out)) == ak.to_list(_RAW.MET_pt * (np.arange(6.0) + 1))
+
+
+class _Checks(ak.Array):  # type: ignore[misc]
+    @property
+    def weight(self) -> Any:
+        return self.MET_pt * (2 if "junk" in self.fields else 1)
+
+    def scaled(self) -> Any:
+        return self.MET_pt * (2 if "junk" in self.fields else 1)
+
+
+class _JetChecks(ak.Array):  # type: ignore[misc]
+    @property
+    def boosted(self) -> Any:
+        return self.pt * (2 if "eta" in self.fields else 1)
+
+
+_BEHAVIOR: Any = {("*", "Event"): _Checks, ("*", "Jet"): _JetChecks}
+_NAMED = ak.with_name(
+    ak.Array(
+        {**{f: _RAW[f] for f in ("run", "MET_pt", "junk")}, "Jet": ak.with_name(_RAW.Jet, "Jet")}
+    ),
+    "Event",
+)
+_BEHAVED = {
+    "a property": (lambda e: e[e.MET_pt > 15].weight, None),
+    "a method": (lambda e: e[e.MET_pt > 15].scaled(), None),
+    "a sub-record property": (lambda e: e[e.MET_pt > 15].Jet.boosted, ("Jet", "MET_pt")),
+}
+
+
+@pytest.mark.parametrize(("build", "columns"), _BEHAVED.values(), ids=_BEHAVED)
+def test_a_behavior_that_sees_the_record_s_fields_reads_them_all(
+    tmp_path: Path, build: Any, columns: tuple[str, ...] | None
+) -> None:
+    ak.to_parquet(_NAMED, tmp_path / "ev.parquet")
+    session = Session(AwkwardBackend(behavior=_BEHAVIOR))
+    events = from_parquet("events", [str(tmp_path / "ev.parquet")], session=session)
+    out = build(events)
+    assert graphed.read_columns(out, events.node_id) == columns
+    assert ak.to_list(graphed.materialize(out)) == ak.to_list(
+        build(ak.Array(_NAMED, behavior=_BEHAVIOR))
+    )

@@ -29,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import awkward as ak
 import numpy as np
@@ -527,23 +527,35 @@ def project_buffers_many(arrays: Sequence[Array], *, on_fail: str = "raise") -> 
     return result
 
 
-def _named_fields(arrays: Sequence[Array]) -> set[str]:
-    """Return every field name a ``field``/``fields`` op in the arrays' graphs accesses."""
-    names: set[str] = set()
+def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
+    """Return every field name the arrays' graphs access.
 
-    def on_op(_nid: int, name: str, _ins: list[object], params: Mapping[str, Any]) -> object:
+    ``None`` when a behavior property or method runs on a record holding fields of ``top``: it can
+    test which of them are present without reading any.
+    """
+    session = arrays[0].session
+    names: set[str] = set()
+    behaves = False
+
+    def on_op(nid: int, name: str, ins: list[object], params: Mapping[str, Any]) -> object:
+        nonlocal behaves
+        tt = getattr(session.form_of(cast("int", ins[0])), "tt", None) if ins else None
+        given = set(getattr(tt, "fields", None) or ())
         if name == "field":
-            names.add(str(params["field"]))
+            names.add(field := str(params["field"]))
+            behaves |= field not in given and bool(given & top)
         elif name == "fields":
-            names.update(str(params["fields"]).split(","))
-        return None
+            names.update(f for f in str(params["fields"]).split(",") if f)
+        elif name == "method":
+            behaves |= bool(given & top)
+        return nid
 
     memo: dict[int, object] = {}
     for array in arrays:
-        array.session.walk(
-            array, source=lambda _nid: None, op=on_op, external=lambda *_: None, memo=memo
+        session.walk(
+            array, source=lambda nid: nid, op=on_op, external=lambda nid, *_: nid, memo=memo
         )
-    return names
+    return None if behaves else names
 
 
 def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
@@ -553,13 +565,17 @@ def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | N
     replays each access, so a named field must be in the chunk even when its buffers go unread.
     """
     session = arrays[0].session
-    needs = project_buffers_many(arrays, on_fail="pass").buffers_for(
-        session.source_name(source_nid)
-    )
     form = session.form_of(source_nid)
     assert isinstance(form, _backend.AwkwardForm)  # this backend recorded the source
     fields = set(form.tt.fields)
-    read = ({path.split(".")[0] for path in needs} | _named_fields(arrays)) & fields
+    named = _named_fields(arrays, fields)
+    if named is None:
+        return None
+    needs = project_buffers_many(arrays, on_fail="pass").buffers_for(
+        session.source_name(source_nid)
+    )
+    touched = {f for f in fields if any(p == f or p.startswith(f + ".") for p in needs)}
+    read = (touched | named) & fields
     return tuple(sorted(read)) if read and read != fields else None
 
 

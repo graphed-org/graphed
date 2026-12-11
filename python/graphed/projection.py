@@ -161,8 +161,7 @@ def read_columns(
     This is the read set the compiled-IR *evaluation* needs — every field the IR replays must exist
     in the chunk, a superset of buffer-level projection — and is what a plan passes to
     ``PartitionedSource.read_partition(partition, columns, ...)`` (``None`` reads the source's full
-    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans;
-    backend-agnostic, using only the generic ``session.walk`` graph traversal.
+    selection). The dask-awkward ``necessary_columns`` analogue for graphed plans.
 
     A ``Varied`` entry contributes EVERY universe: the answer is one union read set, and the
     ``None`` a conservative member reports dominates it.
@@ -172,11 +171,15 @@ def read_columns(
     members = [member for output in outputs for member in universes_of(output)]
     if source_nid is None:
         # a name can repeat across Sessions or source params, so one key may be several sources
-        by_name: dict[str, list[tuple[str, ...] | None]] = {}
+        # one call per source, so the backend's read_fields report runs once for all its readers
+        readers: dict[tuple[int, int], list[Array]] = {}
         for member in members:
-            session = member.session
-            for nid in sorted(session.reachable_sources(member.node_id)):
-                by_name.setdefault(session.source_name(nid), []).append(read_columns(member, nid))
+            for nid in sorted(member.session.reachable_sources(member.node_id)):
+                readers.setdefault((id(member.session), nid), []).append(member)
+        by_name: dict[str, list[tuple[str, ...] | None]] = {}
+        for (_, nid), group in readers.items():
+            name = group[0].session.source_name(nid)
+            by_name.setdefault(name, []).append(read_columns(group, nid))
         return {name: _union(reads) for name, reads in by_name.items()}
 
     sentinel = object()
