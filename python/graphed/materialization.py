@@ -709,13 +709,16 @@ def head(array: Array, n: int = 5) -> Any:
     """Return the first ``n`` rows of ``array``'s value, reading as little as that takes.
 
     Reads the used columns of the first entries, widening until ``n`` rows survive the cuts or the
-    data ends. Rows downstream of a reduction need the whole dataset, so they read all of it.
+    data ends. Rows downstream of a reduction need the whole dataset, so they read all of it. A
+    scalar has no rows, so it is returned whole, as :func:`materialize` returns it.
     """
     refuse_container("graphed.head", array)
     n = index(n)
     if n < 0:
         raise ValueError(f"head(n=) is at least 0, not {n}")
     session = array.session
+    if getattr(session.form(array), "ndim", None) == 0:  # a scalar has no rows to shorten
+        return materialize(array)
     if array.node_id in _past_boundary(session._reached([array])):
         return materialize(array[:n])
     # a round costs per op, not per entry, so the first reads a few tens of entries

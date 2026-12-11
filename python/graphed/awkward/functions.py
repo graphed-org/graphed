@@ -959,7 +959,9 @@ def head(arr: Array, n: int = 5) -> object:
 
 
 def sample(arr: Array, *, factor: int) -> object:
-    """EAGER peek at every ``factor``-th row."""
+    """EAGER peek at every ``factor``-th row; a scalar has none, so it is returned whole."""
+    if getattr(arr.session.form(arr), "ndim", None) == 0:
+        return arr.session.materialize(arr)
     return arr.session.materialize(arr[::factor])
 
 
