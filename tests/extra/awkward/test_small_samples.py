@@ -617,6 +617,13 @@ def test_head_and_sample_of_a_scalar_return_its_value(build: Any, n: int) -> Non
     assert gak.sample(scalar, factor=2) == value
 
 
+@pytest.mark.parametrize(("factor", "error"), [(0, ValueError), ("2", TypeError)])
+def test_sample_of_a_scalar_refuses_a_bad_factor(factor: Any, error: type[Exception]) -> None:
+    x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=Session(AwkwardBackend()))
+    with pytest.raises(error):
+        gak.sample(gak.sum(x, axis=None), factor=factor)
+
+
 def test_head_of_a_numpy_aggregate_returns_its_value() -> None:
     flat = gnp.from_array("y", np.arange(6.0), session=Session(gnp.NumpyBackend()))
     assert graphed.head(flat.sum(), 0) == 15.0

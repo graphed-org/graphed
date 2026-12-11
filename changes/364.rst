@@ -1,0 +1,6 @@
+.. under: 0.0.13 (unreleased)
+
+* ``graphed.head`` of a scalar result, such as a whole-array sum or max, now returns the value, as
+  ``graphed.materialize`` does, for any ``n``; in 0.0.12 it raised ``GraphedTypeError: ill-typed op
+  'slice' ... array is 0-dimensional``, or a ``TypeError`` about ``len()`` for a scalar returned by
+  ``.map``. ``gak.sample`` of a scalar returns the value too (#364).
