@@ -93,10 +93,11 @@ What the line can say:
   raises.
 * ``not shown: reads every column of 'Events'`` — the value needs every column of a source, such as
   the whole ``events`` record, which costs seconds to read; ``graphed.head(x)`` reads it anyway.
-  With a source that keeps no read list of its own (``graphed.awkward.from_parquet``), an operation
-  on its whole record, such as ``events[mask]``, needs every column too; select the fields first
-  (``events[["Jet_pt"]][mask]``). ``not shown: reads 'x' whole`` names a source that is not read in
-  partitions.
+  On a ``graphed.awkward.from_parquet`` source, a cut of the whole record and every field taken
+  from it, such as ``events[mask]`` and ``events[mask].Jet.pt``, are not shown either
+  (`#369 <https://github.com/graphed-org/graphed/issues/369>`__); take the field first,
+  ``events.Jet.pt[mask]``, and it is. Sources from ``uproot.graphed`` and coffea are not affected.
+  ``not shown: reads 'x' whole`` names a source that is not read in partitions.
 
 A Varied array shows its nominal universe and names how to see another.
 
@@ -115,7 +116,8 @@ Limits:
   ordinary constant: the preview never hands values to your code, but ``head`` and ``materialize``
   do.
 * Values are kept until ``session.preview`` is set again: a file rewritten on disk, or an
-  in-memory array changed in place, shows its old values.
+  in-memory array changed in place, shows its old values. A failure is kept the same way, so a
+  read that failed once, such as a file briefly unreachable, shows its error until then.
 * With the preview on, an error message that quotes a deferred array quotes its value line too.
 * A function given to ``map`` that starts a thread which prints a deferred array waits forever:
   the look running that function holds the lock the thread's look needs.
