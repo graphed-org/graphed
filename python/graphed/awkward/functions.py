@@ -27,7 +27,15 @@ from graphed.errors import DeferredTypeError, GraphedError, GraphedTypeError
 from graphed.provenance import capture
 from graphed.shuffle import JOINKEY, route_key
 from graphed.systematics.varied import instances_in
-from graphed.varied import Varied, boundary_refusal, expand, expand_tuple, narrow, session_of
+from graphed.varied import (
+    Varied,
+    boundary_refusal,
+    expand,
+    expand_tuple,
+    narrow,
+    refuse_container,
+    session_of,
+)
 
 from ..preserve.externals._helpers import _payload_bytes, model_form_params, refuse_unread_inputs
 from ..preserve.externals.correctionlib_external import (
@@ -41,6 +49,7 @@ from ..preserve.externals.onnx_external import ONNX_PLUGIN, feed_conflict
 from . import payloads
 from ._dispositions import GAK_ARG_FIXTURES as GAK_ARG_FIXTURES
 from ._dispositions import GAK_DISPOSITIONS as GAK_DISPOSITIONS
+from ._dispositions import GAK_PEEKS
 from ._dispositions import GakArgFixture as GakArgFixture
 from ._dispositions import GakSlot as GakSlot
 from ._params import (
@@ -1071,6 +1080,8 @@ def _dispatched(fn: Callable[..., Any], kind: str) -> Callable[..., Any]:
         if not found:
             return fn(*args, **kwargs)
         if kind == "refusing":
+            if fn.__name__ in GAK_PEEKS:
+                refuse_container(f"gak.{fn.__name__}", *args, *kwargs.values())
             raise boundary_refusal(f"gak.{fn.__name__}", *args, *kwargs.values())
         if kind == "eager-metadata":
             return fn(
