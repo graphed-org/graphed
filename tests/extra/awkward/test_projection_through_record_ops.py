@@ -14,6 +14,8 @@ from graphed.awkward import AwkwardBackend, from_awkward, from_parquet, gak
 from graphed.core.execution import SequentialRunner
 from graphed.session import Session
 
+pytest.importorskip("pyarrow")
+
 _RAW = ak.Array(
     {
         "run": np.arange(6),
@@ -30,6 +32,10 @@ _NARROWED = {
     "gak.mask": (lambda e: gak.mask(e, e.MET_pt > 15).Jet.pt, ("Jet", "MET_pt")),
     "a zip": (lambda e: gak.zip({"ev": e, "w": e.run}, depth_limit=1).ev.Jet.pt, ("Jet", "run")),
     "with_field": (lambda e: gak.with_field(e, e.MET_pt * 2, "x").Jet.pt, ("Jet", "MET_pt")),
+    "with_field over a field": (
+        lambda e: gak.with_field(e, e.MET_pt * 2, "junk").Jet.pt,
+        ("Jet", "MET_pt"),
+    ),
     "an unused zip leg": (
         lambda e: gak.zip({"a": e[e.run > 0].Jet.pt, "b": e[e.run > 0].Jet.eta}).a,
         ("Jet", "run"),
@@ -44,6 +50,8 @@ _WHOLE = {
     "the whole record": lambda e: e[e.MET_pt > 15],
     "gak.where": lambda e: gak.where(e.MET_pt > 15, e, e).MET_pt,
     "a map over it": lambda e: e[e.MET_pt > 15].map(lambda chunk: chunk.Jet.pt),
+    "without_field": lambda e: gak.without_field(e, "junk").Jet.pt,
+    "without_field after a mask": lambda e: gak.without_field(e[e.MET_pt > 15], "junk").Jet.pt,
 }
 
 

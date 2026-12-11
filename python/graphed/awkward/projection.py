@@ -362,20 +362,30 @@ def _ids(keys: Iterable[str], rebuilt: Mapping[str, int]) -> np.ndarray:
     return out
 
 
-def _reporting(session: Session, nid: int, key: str) -> tuple[ak.Array, object, object]:
-    """Return a reporting typetracer of node ``nid``'s form, its buffers keyed by ``key``."""
-    form = session.form_of(nid).tt.layout.form_with_key(form_key=key)  # type: ignore[attr-defined]
+def _reporting(
+    session: Session, nid: int, key: str, columns: Sequence[str] | None = None
+) -> tuple[ak.Array, object, object]:
+    """Return a reporting typetracer of node ``nid``'s form, its buffers keyed by ``key``.
+
+    ``columns`` narrows the form to those column paths.
+    """
+    layout: Any = session.form_of(nid).tt.layout  # type: ignore[attr-defined]
+    if columns is not None:
+        narrowed = layout.form.select_columns(list(columns))
+        layout = ak.typetracer.typetracer_from_form(narrowed, highlevel=False)
+    form = layout.form_with_key(form_key=key)
     layout, report = ak.typetracer.typetracer_with_report(form, highlevel=False)
     return ak.Array(layout), report, form
 
 
 def _sources(
-    session: Session,
+    session: Session, narrowed: Mapping[int, Sequence[str]] | None = None
 ) -> tuple[dict[int, tuple[object, object, str]], dict[int, ak.Array]]:
     reports: dict[int, tuple[object, object, str]] = {}
     tracers: dict[int, ak.Array] = {}
     for nid in session.source_ids():
-        tracers[nid], report, form = _reporting(session, nid, f"s{nid}-n{{id}}")
+        columns = (narrowed or {}).get(nid)
+        tracers[nid], report, form = _reporting(session, nid, f"s{nid}-n{{id}}", columns)
         reports[nid] = (report, form, session.source_name(nid))
     return reports, tracers
 
@@ -396,12 +406,19 @@ def _replay(
 
 
 def _walked(
-    arrays: Sequence[Array], on_fail: str, *, summarize: bool
+    arrays: Sequence[Array],
+    on_fail: str,
+    *,
+    summarize: bool,
+    narrowed: Mapping[int, Sequence[str]] | None = None,
 ) -> tuple[dict[int, tuple[object, object, str]], bool]:
-    """`_replay`; ``summarize=False`` evaluates every node, the result summaries must equal."""
+    """`_replay`; ``summarize=False`` evaluates every node, the result summaries must equal.
+
+    ``narrowed`` maps a source node id to the only columns its tracer holds.
+    """
     session = arrays[0].session
     backend = session.backend
-    reports, tracers = _sources(session)
+    reports, tracers = _sources(session, narrowed)
     summaries = _Summaries.plan(session, arrays, reports, tracers) if summarize else None
     conservative = False
 
@@ -576,8 +593,8 @@ def _named_fields(arrays: Sequence[Array], top: set[str]) -> set[str] | None:
 def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | None:
     """Return the top-level fields of one source that ``arrays`` read, ``None`` for all of them.
 
-    The fields the typetracer touches, plus every source field a recorded access names: evaluation
-    replays each access, so a named field must be in the chunk even when its buffers go unread.
+    The fields the typetracer touches, plus every source field a recorded access names, kept only
+    when the graphs replay on a source holding just those fields (`replays_on`).
     """
     session = arrays[0].session
     form = session.form_of(source_nid)
@@ -591,7 +608,18 @@ def read_fields(arrays: Sequence[Array], source_nid: int) -> tuple[str, ...] | N
     )
     touched = {f for f in fields if any(p == f or p.startswith(f + ".") for p in needs)}
     read = (touched | named) & fields
-    return tuple(sorted(read)) if read and read != fields else None
+    if not read or read == fields or not replays_on(arrays, source_nid, sorted(read)):
+        return None
+    return tuple(sorted(read))
+
+
+def replays_on(arrays: Sequence[Array], source_nid: int, columns: Sequence[str]) -> bool:
+    """Return whether each node of the arrays' graphs evaluates on a source of only ``columns``."""
+    try:
+        _walked(arrays, "pass", summarize=False, narrowed={source_nid: columns})
+    except Exception:  # an op the narrowed source cannot satisfy: the read list must widen
+        return False
+    return True
 
 
 _KEPT_ENV = "GRAPHED_PROJECTION_CACHE"

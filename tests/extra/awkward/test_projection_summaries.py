@@ -149,7 +149,7 @@ def _reaching(monkeypatch: pytest.MonkeyPatch, session: Session, outside: Any) -
     tracers: dict[int, Any] = {}
     sources = projection._sources
     monkeypatch.setattr(
-        projection, "_sources", lambda s: (r := sources(s), tracers.update(r[1]))[0]
+        projection, "_sources", lambda *a: (r := sources(*a), tracers.update(r[1]))[0]
     )
     calls = _counted(session, monkeypatch)
     evaluate = session.backend.eval_stage
