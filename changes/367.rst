@@ -1,0 +1,10 @@
+.. under: 0.0.13 (unreleased)
+
+* With ``Session.preview = True``, or ``GRAPHED_PREVIEW=1`` set when a Session is made, ``print``,
+  ``repr``, a debugger and Jupyter show a deferred array's first rows beside its type, computed
+  from the first 1000 entries of the data (``session.preview = N`` or a plan's partition picks
+  another sample). The program records the same graph with it on or off, and ``if x:``, ``len``,
+  ``float`` and every other conversion to a value still refuse. A value past a reduction is
+  labelled as computed on the sample, a failing one shows its error in place of values, and the
+  whole ``events`` record is not read. See "Seeing values while you write an analysis" in the
+  ``graphed.debug`` docs (#367).
