@@ -1,0 +1,7 @@
+.. under: 0.0.13 (unreleased)
+
+* ``gak.sample``, ``gak.head`` and ``gak.to_list`` of a varied array now raise ``GraphedError``,
+  as ``graphed.head`` does, naming ``graphed.systematics.universe(v, label)`` to look at one
+  universe. In 0.0.12 all three silently returned the nominal universe's values only, so
+  ``gak.head`` and ``gak.to_list`` of a varied array, which used to return values, now refuse too
+  (#368).

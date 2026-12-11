@@ -16,9 +16,10 @@ from typing import Any
 #   *container-traversing*  the arrays live INSIDE a Mapping/Sequence argument
 #   *tuple-returning*       the wrapper rebuilds its result, so it emits one Varied per position
 #   *eager-metadata*        answers on the nominal member (sound by §2.1's form compatibility)
-#   *refusing*              §5.4 boundary verbs
-_GAK_EAGER_METADATA = ("backend_of", "fields", "head", "sample", "to_list", "type_of")
-_GAK_REFUSING = ("join",)
+#   *refusing*              §5.4 boundary verbs, and the peeks, whose values differ per universe
+_GAK_EAGER_METADATA = ("backend_of", "fields", "type_of")
+GAK_PEEKS = ("head", "sample", "to_list")
+_GAK_REFUSING = ("join", *GAK_PEEKS)
 _GAK_TUPLE_RETURNING = ("broadcast_arrays", "unzip")
 _GAK_CONTAINER_TRAVERSING = (
     "apply_correction", "argcartesian", "cartesian", "concatenate", "onnx_inference", "zip",
