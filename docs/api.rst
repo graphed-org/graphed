@@ -21,7 +21,9 @@ recorded operation, instead of the optimized graph. ``materialize`` evaluates an
 (Arrays, part writes, plans, deferred histograms, or any nesting of them) from any number of
 Sessions in this process, with no executor, reading only the source columns they use; a class
 joins it by defining ``__graphed_pieces__`` to return ``PlanPieces``. ``materialize(entries=N)`` and
-``materialize(partition=)`` evaluate a small sample, and ``head`` peeks at a result's first rows. One
+``materialize(partition=)`` evaluate a small sample, and ``head`` peeks at a result's first rows;
+with ``Session.preview`` on (or ``GRAPHED_PREVIEW=1``), ``print``, a debugger and Jupyter show a
+deferred array's first rows beside its type, recording nothing (see :doc:`debug/index`). One
 Session can record several sources (a reader's ``session=``); a plan reads only the ones its outputs
 reach. An op pairing rows of two partitioned sources raises ``graphed.errors.SourceRowsError``: say
 how they match with ``join``, keyed or ``how="positional"``, and ``aggregate_plan`` over the join

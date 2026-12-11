@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
+import os
 import threading
 import types
 import warnings
@@ -38,7 +39,22 @@ from .systematics.state import SystematicsState
 from .write import PartitionedSource
 
 if TYPE_CHECKING:
+    from .preview import Preview
     from .services import ServiceSpec
+
+#: the environment variable a new Session's :attr:`Session.preview` starts from
+PREVIEW_ENV = "GRAPHED_PREVIEW"
+
+
+def _preview_from_env() -> bool | int:
+    text = os.environ.get(PREVIEW_ENV, "")
+    if text in ("", "0"):
+        return False
+    if text == "1":
+        return True
+    if text.isdigit() and int(text) > 0:
+        return int(text)
+    raise ValueError(f"{PREVIEW_ENV} is unset, 0, 1 or a positive entry count, not {text!r}")
 
 
 def evaluator_key(content_hash: str, params: Mapping[str, object]) -> str:
@@ -216,6 +232,52 @@ class Session:
         self._entries = array("i")
         # a payload's content -> the one object every node recording it shares
         self._payloads: dict[bytes, bytes] = {}
+        self._preview: Preview | None = None
+        self._preview_spec: bool | int | graphed.core.Partition = False
+        self.preview = _preview_from_env()
+
+    @property
+    def preview(self) -> bool | int | graphed.core.Partition:
+        """What ``repr``, ``print`` and a debugger show a deferred array's values from.
+
+        ``False`` (the default) shows its type only. ``True`` shows its first rows over the first
+        1000 entries of the first partition, a positive ``int`` over that many entries, and a
+        :class:`~graphed.core.Partition` over that chunk, as :func:`graphed.materialize` reads
+        them. Only the text changes: what a program records, and every refusal of a value, stay
+        as they are. A new Session starts from the ``GRAPHED_PREVIEW`` environment variable
+        (``1``, or an entry count). Setting it drops the values shown so far.
+
+        >>> import awkward as ak
+        >>> from graphed import Session
+        >>> from graphed.awkward import AwkwardBackend, from_awkward
+        >>> session = Session(AwkwardBackend())
+        >>> x = from_awkward("x", ak.Array([[1.0, 2.0], [], [3.0]]), session=session)
+        >>> session.preview = True
+        >>> print(x[x > 1.5])
+        graphed.Array<## * var * float64, from 'x'>
+          sample, first 1000 entries of 'x' (3 rows): [[2], [], [3]]
+        """
+        return self._preview_spec
+
+    @preview.setter
+    def preview(self, spec: bool | int | graphed.core.Partition) -> None:
+        if not (
+            spec is True
+            or spec is False
+            or (type(spec) is int and spec > 0)
+            or isinstance(spec, graphed.core.Partition)
+        ):
+            raise ValueError(
+                "Session.preview is False, True, a positive entry count or a Partition, "
+                f"not {spec!r}"
+            )
+        old, self._preview_spec, self._preview = self._preview, spec, None
+        if spec is not False:
+            from .preview import Preview
+
+            self._preview = Preview(self, spec)
+        if old is not None:
+            old.close()
 
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Session:
         """Return this Session: one graph has one Session, so a copy shares what it records."""
