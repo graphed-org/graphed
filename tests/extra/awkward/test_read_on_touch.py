@@ -177,10 +177,11 @@ def test_an_unread_column_is_read_when_touched(
     eager = ak.from_parquet(files[0])
     assert chunk.fields == eager.fields
     assert ak.to_list(chunk.junk) == ak.to_list(eager.junk)
-    assert reads == [("MET_pt",), ("junk",)]
+    rest = ("run", "x", "Jet.pt", "Jet.eta", "Jet.tag", "junk")
+    assert reads == [("MET_pt",), rest]
     assert ak.to_list(chunk.Jet.tag) == ak.to_list(eager.Jet.tag)
-    # the list's offsets come with the first leaf under it
-    assert reads == [("MET_pt",), ("junk",), ("Jet.eta",), ("Jet.tag",)]
+    assert ak.to_list(chunk) == ak.to_list(eager)
+    assert reads == [("MET_pt",), rest]
 
 
 def test_a_dictionary_and_a_fixed_size_column_read_narrowed_and_on_touch(
@@ -203,7 +204,7 @@ def test_a_dictionary_and_a_fixed_size_column_read_narrowed_and_on_touch(
     loader: Any = events.session.sources()[events.node_id]
     chunk = loader.read_partition(loader.partitions(1)[0], ("r",), None)
     assert ak.to_list(chunk.c) == ak.to_list(eager.c)
-    assert reads == [("r",), ("c",)]
+    assert reads == [("r",), ("c", "fx")]
 
 
 def test_a_dotted_field_name_is_not_a_nested_path(tmp_path: Path) -> None:
@@ -226,3 +227,52 @@ def test_a_bracketed_field_name_is_not_a_pattern(tmp_path: Path) -> None:
 def test_a_chunk_with_unread_columns_is_sized_as_read_in_full(files: list[str]) -> None:
     full = _chunk(files, ())
     assert gshuffle.estimated_bytes(_chunk(files, ("MET_pt",))) == full.nbytes
+
+
+_DISAGREE: dict[str, tuple[tuple[Any, bool, list[Any]], ...]] = {
+    "required then nullable": (
+        (pa.float64(), False, [1.0, 2.0]),
+        (pa.float64(), True, [None, 3.0]),
+    ),
+    "nullable then required": (
+        (pa.float64(), True, [None, 3.0]),
+        (pa.float64(), False, [1.0, 2.0]),
+    ),
+    "int32 then int64": ((pa.int32(), False, [1, 2]), (pa.int64(), False, [3, 4])),
+    "int64 then int32": ((pa.int64(), False, [1, 2]), (pa.int32(), False, [3, 4])),
+}
+
+
+@pytest.mark.parametrize("case", list(_DISAGREE))
+def test_a_file_whose_schema_differs_reads_on_its_own_form(tmp_path: Path, case: str) -> None:
+    paths = []
+    for name, (kind, nullable, x) in zip("ab", _DISAGREE[case], strict=True):
+        schema = pa.schema([pa.field("y", pa.int64(), False), pa.field("x", kind, nullable)])
+        paths.append(str(tmp_path / f"{name}.parquet"))
+        pq.write_table(pa.table({"y": [1, 2], "x": x}, schema=schema), paths[-1])
+    events = from_parquet("e", paths, session=Session(AwkwardBackend()))
+    x = _DISAGREE[case][0][2] + _DISAGREE[case][1][2]
+    assert graphed.materialize(events.x).tolist() == x
+    loader: Any = events.session.sources()[events.node_id]
+    for path, part in zip(paths, loader.partitions(1), strict=True):
+        chunk, eager = loader.read_partition(part, ("y",), None), ak.from_parquet(path)
+        assert (str(chunk.x.type), chunk.x.tolist()) == (str(eager.x.type), eager.x.tolist())
+
+
+def test_a_rewritten_file_reads_on_its_new_form(tmp_path: Path) -> None:
+    path = str(tmp_path / "a.parquet")
+    for nullable, x in ((False, [1.0, 2.0]), (True, [None, 3.0])):
+        schema = pa.schema([pa.field("y", pa.int64()), pa.field("x", pa.float64(), nullable)])
+        pq.write_table(pa.table({"y": [1, 2], "x": x}, schema=schema), path)
+        events = from_parquet("e", path, session=Session(AwkwardBackend()))
+        assert graphed.materialize(events.x).tolist() == x
+
+
+def test_a_later_file_s_extra_field_is_not_in_the_chunk(tmp_path: Path) -> None:
+    paths = [str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet")]
+    pq.write_table(pa.table({"y": [1], "x": [1.0]}), paths[0])
+    pq.write_table(pa.table({"y": [2], "x": [2.0], "a.b": [3]}), paths[1])
+    events = from_parquet("e", paths, session=Session(AwkwardBackend()))
+    loader: Any = events.session.sources()[events.node_id]
+    chunk = loader.read_partition(loader.partitions(1)[1], ("x",), None)
+    assert (chunk.fields, ak.to_list(chunk)) == (["y", "x"], [{"y": 2, "x": 2.0}])

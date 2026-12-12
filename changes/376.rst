@@ -4,5 +4,8 @@
   ``with_field``, ``without_field``, a zip or a slice of the record; before, some of these read every
   column and others dropped fields a behavior or a write still looked at, giving wrong values or an
   error. Every recorded field stays in a chunk, and a column the graph did not ask for is read from
-  the file when something touches it (#369, #370, #374, #375).
+  the file, with every other unread one, when something touches it (#369, #370, #374, #375).
+* A field after a cut of a ``from_parquet`` source whose files differ in nullability or integer
+  width now reads, each chunk typed by its own file; before, it raised ``AppendRowGroups requires
+  equal schemas``.
 * graphed now requires ``awkward>=2.8``.
