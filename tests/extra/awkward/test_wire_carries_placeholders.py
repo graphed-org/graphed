@@ -12,7 +12,7 @@ from awkward._nplikes.placeholder import PlaceholderArray
 
 import graphed
 from graphed import Session, repartition, shuffle_plan
-from graphed.awkward import AwkwardBackend, gak, shuffle
+from graphed.awkward import AwkwardBackend, from_parquet, gak, shuffle
 from graphed.core import SequentialRunner
 
 _FORM = ak.forms.from_dict(
@@ -44,6 +44,10 @@ def test_a_placeholder_crosses_the_wire_as_a_placeholder() -> None:
         ak.to_list(back.junk)
 
 
+def test_a_placeholder_is_sized_as_nothing() -> None:
+    assert shuffle.estimated_bytes(_chunk()) == np.arange(4.0).nbytes
+
+
 def _floats(values: Any) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 
@@ -65,6 +69,13 @@ def _shuffled(source: Any) -> Any:
         steps_per_file=2,
     )
     return SequentialRunner().run(plan).value
+
+
+def test_a_field_after_repartition_of_a_parquet_record(tmp_path: Path) -> None:
+    pytest.importorskip("pyarrow")
+    ak.to_parquet(ak.Array({"x": np.arange(10.0), "junk": np.arange(10)}), tmp_path / "e.parquet")
+    events = from_parquet("events", str(tmp_path / "e.parquet"), session=Session(AwkwardBackend()))
+    assert _shuffled(events) == (45.0,)
 
 
 def test_a_field_after_repartition_of_an_uproot_record(tmp_path: Path) -> None:

@@ -11,8 +11,10 @@ producer process, and the golden vectors pin it against any other pure hash.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import pickle
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -73,7 +75,44 @@ def _is_placeholder(buffer: Any) -> bool:
 
 
 def _is_read(layout: Any) -> bool:
-    return not any(_is_placeholder(b) for b in ak.to_buffers(layout)[2].values())
+    # an on-touch buffer is unread too, and its flag reads without touching it
+    return layout.is_all_materialized and not _holds_placeholder(layout)
+
+
+def _own(layout: Any) -> list[Any]:
+    """Return the buffers of ``layout``'s own node, untouched."""
+    names = ("offsets", "starts", "stops", "index", "mask", "tags")
+    own = [getattr(layout, n).data for n in names if hasattr(layout, n)]
+    return [*own, layout.data] if layout.is_numpy else own
+
+
+def _holds_placeholder(layout: Any) -> bool:
+    if any(_is_placeholder(b) for b in _own(layout)):
+        return True
+    if layout.is_record or layout.is_union:
+        return any(_holds_placeholder(c) for c in layout.contents)
+    return hasattr(layout, "content") and _holds_placeholder(layout.content)
+
+
+def _lazy(parts: list[Any], length: int) -> Any:
+    """``parts`` concatenated when first touched; their joined form comes from empty arrays."""
+    # packed on both sides, since a concatenation's node classes depend on where parts start
+    empties = [*{str(p.form): p.form.length_zero_array(highlevel=False) for p in parts}.values()]
+    if len(parts) > 1 and len(empties) == 1:
+        empties *= 2  # one array concatenates unmerged
+    joined_empty = ak.concatenate(empties, axis=0, highlevel=False)
+    form = ak.to_packed(joined_empty, highlevel=False).form_with_key()
+    lock = threading.Lock()
+    cached = functools.cache(
+        lambda: ak.to_buffers(ak.to_packed(ak.concatenate(parts, axis=0, highlevel=False)))[2]
+    )
+
+    def joined() -> dict[str, Any]:
+        with lock:  # threads touching one join concatenate it once
+            return cached()
+
+    buffers = {key: lambda k=key: np.asarray(joined()[k]) for key in form.expected_from_buffers()}
+    return ak.from_buffers(form, length, buffers, highlevel=False)
 
 
 def _content_starts(parts: list[Any]) -> Any:
@@ -99,6 +138,12 @@ def _joined(parts: list[Any]) -> Any:
     if head.is_record:
         contents = [_joined([p.content(f) for p in parts]) for f in head.fields]
         return head.copy(contents=contents, length=length)
+    # a node some part has not read, or whose class its file changed, joins when touched
+    if not any(_holds_placeholder(p) for p in parts) and (
+        any(type(p) is not type(head) for p in parts)
+        or not all(getattr(b, "is_materialized", True) for p in parts for b in _own(p))
+    ):
+        return _lazy(parts, length)
     if isinstance(head, ak.contents.ListOffsetArray) and not any(
         _is_placeholder(p.offsets.data) for p in parts
     ):
@@ -182,6 +227,12 @@ def slice_rows(block: ak.Array, start: int, stop: int) -> ak.Array:
 
 def estimated_bytes(block_or_form: object) -> int:
     """Measured buffer bytes (NOT entry count — jagged bytes are not a function of #rows)."""
+    if isinstance(block_or_form, ak.Array):
+        if isinstance(nbytes := block_or_form.layout.nbytes, int):
+            return nbytes
+        # an unknown length: read the on-touch columns `to_wire` ships; a placeholder crosses empty
+        buffers = ak.to_buffers(block_or_form)[2].values()
+        return sum(np.asarray(b).nbytes for b in buffers if not _is_placeholder(b))
     return int(getattr(block_or_form, "nbytes", 0))
 
 

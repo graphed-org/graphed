@@ -19,8 +19,9 @@ import importlib
 import operator
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal, cast, overload
 
 import awkward as ak
@@ -74,6 +75,7 @@ from ._varied_write import (
 )
 from .backend import AwkwardBackend, AwkwardForm, _canonical, shipped_behavior
 from .functions import fill_none
+from .projection import project_buffers_many
 
 
 def _schema_form(paths: Sequence[str], columns: Sequence[str] | None) -> AwkwardForm:
@@ -87,14 +89,18 @@ def _schema_form(paths: Sequence[str], columns: Sequence[str] | None) -> Awkward
     wrote would not type like an eager read of it and a behavior keyed on a record name would
     never resolve. The zero-row file is written OUTSIDE the dataset, and no event data is read.
     """
-    with tempfile.TemporaryDirectory() as scratch:
-        empty = os.path.join(scratch, "schema.parquet")
-        gpq._pq().write_table(gpq.schema_of(paths).empty_table(), empty)
-        form = ak.from_parquet(empty).layout.form
+    form = _arrow_form(gpq.schema_of(paths))
     if columns:
         form = form.select_columns(list(columns))
     tt = ak.Array(form.length_zero_array(highlevel=False).to_typetracer(forget_length=True))
     return AwkwardForm(tt)
+
+
+def _arrow_form(schema: Any) -> Any:
+    with tempfile.TemporaryDirectory() as scratch:
+        empty = os.path.join(scratch, "schema.parquet")
+        gpq._pq().write_table(schema.empty_table(), empty)
+        return ak.from_parquet(empty).layout.form
 
 
 @dataclass(frozen=True)
@@ -107,6 +113,7 @@ class _DatasetLoader:
 
     paths: tuple[str, ...]
     columns: tuple[str, ...] | None
+    form: Any = field(compare=False, repr=False)  # the recorded source form
     steps_per_file: int = 1
     open_files: bool = False
 
@@ -127,7 +134,30 @@ class _DatasetLoader:
     def read_partition(
         self, partition: Partition, columns: Sequence[str] | None, resources: Any
     ) -> ak.Array:
-        return read_parquet_partition(partition, columns if columns else (self.columns or None))
+        # every leaf is the full selection, read as such: a column name may not survive as a path;
+        # a field name that is not literal as a parquet column makes its source read whole
+        if not columns or set(columns) >= set(self.form.columns()) or _ambiguous(self.form):
+            return read_parquet_partition(partition, self.columns or None)
+        form = _file_form(partition.uri)
+        # the chunk's fields are the recorded ones; a later file's extra field is never read
+        recorded = form.select_columns([c.split(".") for c in self.form.columns()])
+        return _read_on_touch(partition, columns, recorded)
+
+    def projected_columns(self, outputs: Sequence[Array]) -> tuple[str, ...]:
+        """Return the leaf columns the outputs' typetracer replay reads from this source.
+
+        Every recorded field stays in the chunk (`_read_on_touch`), so these are read up front:
+        DATA reads a leaf, an offsets-only need its first leaf (parquet stores no offsets alone).
+        """
+        session = outputs[0].session
+        nid = next(n for n, data in session.sources().items() if data is self)
+        proj, name = project_buffers_many(list(outputs), on_fail="pass"), session.source_name(nid)
+        leaves = sorted(self.form.columns())
+        read = {c for p in proj.columns_for(name) for c in _under(p, leaves)}
+        for p in proj.offsets_only_for(name):
+            if (under := _under(p, leaves)) and not read.intersection(under):
+                read.add(under[0])
+        return tuple(sorted(read)) or tuple(leaves[:1])  # a length alone still reads one leaf
 
     def num_entries(self, partition: Partition) -> int:
         return gpq.num_rows(partition.uri)
@@ -187,7 +217,13 @@ def from_parquet(
     form = _schema_form(paths, columns)
     if steps_per_file < 1:
         raise ValueError(f"steps_per_file must be >= 1, got {steps_per_file}")
-    loader = _DatasetLoader(paths, tuple(columns) if columns else None, steps_per_file, open_files)
+    loader = _DatasetLoader(
+        paths,
+        tuple(columns) if columns else None,
+        form.tt.layout.form,
+        steps_per_file,
+        open_files,
+    )
     return gpq.deferred_source(
         name,
         paths=paths,
@@ -197,6 +233,132 @@ def from_parquet(
         steps_per_file=steps_per_file,
         open_files=open_files,
     )
+
+
+def _is_leaf(form: Any) -> bool:
+    return not form.is_record and not hasattr(form, "content")
+
+
+def _ambiguous(form: Any) -> bool:
+    """Whether a field name is a path or a pattern in ``ak.from_parquet``'s column language."""
+    if form.is_record:
+        return any(
+            any(ch in f for ch in ".[*?") or _ambiguous(c)
+            for f, c in zip(form.fields, form.contents, strict=True)
+        )
+    return not _is_leaf(form) and _ambiguous(form.content)
+
+
+def _under(path: str, columns: Sequence[str]) -> list[str]:
+    return [c for c in columns if not path or c == path or c.startswith(path + ".")]
+
+
+def _byte_masked(form: Any) -> Any:
+    """``form`` with each bit mask a byte mask, whose range slice does not read it."""
+    if isinstance(form, ak.forms.BitMaskedForm):
+        content = _byte_masked(form.content)
+        return ak.forms.ByteMaskedForm(
+            "i8", content, form.valid_when, parameters=form.parameters, form_key=form.form_key
+        )
+    if form.is_record:
+        return form.copy(contents=[_byte_masked(c) for c in form.contents])
+    return form if _is_leaf(form) else form.copy(content=_byte_masked(form.content))
+
+
+def _chunk_form(form: Any, columns: Sequence[str], path: str = "") -> Any:
+    """``form`` with every node holding none of ``columns`` byte-masked."""
+    if not _under(path, columns):
+        return _byte_masked(form)
+    if form.is_record:
+        contents = [
+            _chunk_form(c, columns, f"{path}.{f}" if path else f)
+            for f, c in zip(form.fields, form.contents, strict=True)
+        ]
+        return form.copy(contents=contents)
+    return form if _is_leaf(form) else form.copy(content=_chunk_form(form.content, columns, path))
+
+
+def _as_form(layout: Any, form: Any) -> Any:
+    """``layout`` rebuilt with ``form``'s node classes; a read need not keep the recorded ones."""
+    if isinstance(layout, ak.contents.UnmaskedArray) and not form.is_option:
+        layout = layout.content  # a column-selected read wraps records bufferlessly
+    params = form.parameters
+    if isinstance(form, ak.forms.BitMaskedForm | ak.forms.ByteMaskedForm):
+        option = layout if layout.is_option else ak.contents.UnmaskedArray(layout)
+        if isinstance(form, ak.forms.BitMaskedForm):
+            masked = option.to_BitMaskedArray(form.valid_when, form.lsb_order)
+        else:
+            if isinstance(option, ak.contents.BitMaskedArray):
+                option = option.to_ByteMaskedArray()
+            masked = option.to_ByteMaskedArray(form.valid_when)
+        return masked.copy(content=_as_form(masked.content, form.content), parameters=params)
+    if form.is_option:
+        return layout.copy(content=_as_form(layout.content, form.content))
+    if isinstance(form, ak.forms.ListOffsetForm):
+        listed = layout.to_ListOffsetArray64(False)
+        return listed.copy(content=_as_form(listed.content, form.content), parameters=params)
+    if form.is_record:
+        contents = [_as_form(layout.content(f), form.content(f)) for f in form.fields]
+        return ak.contents.RecordArray(contents, form.fields, layout.length, parameters=params)
+    return (
+        layout if _is_leaf(form) else layout.copy(content=_as_form(layout.content, form.content))
+    )
+
+
+def _buffers(layout: Any, form: Any, dtypes: dict[str, Any], out: dict[str, Any]) -> Any:
+    """Each buffer of ``layout`` under the key, and as the dtype, ``ak.from_buffers`` gives it."""
+    for name in ("mask", "offsets", "index"):
+        if (key := f"{form.form_key}-{name}") in dtypes:
+            out[key] = np.asarray(getattr(layout, name).data).astype(dtypes[key], copy=False)
+    if form.is_numpy:
+        key = f"{form.form_key}-data"
+        out[key] = np.asarray(layout.data).astype(dtypes[key], copy=False)
+    elif form.is_record:
+        for f in form.fields:
+            _buffers(layout.content(f), form.content(f), dtypes, out)
+    elif not _is_leaf(form):
+        _buffers(layout.content, form.content, dtypes, out)
+    return out
+
+
+_FILE_FORMS: dict[bytes, Any] = {}
+
+
+def _file_form(uri: str) -> Any:
+    """Return ``uri``'s own form keyed by column path, cached per distinct footer schema."""
+    schema = gpq.schema_of([uri])
+    key = schema.serialize().to_pybytes()  # with its metadata, which holds awkward's names
+    if key not in _FILE_FORMS:
+        empty = _arrow_form(schema).length_zero_array(highlevel=False)
+        _FILE_FORMS[key] = empty.form_with_key_path()
+    return _FILE_FORMS[key]
+
+
+def _read_on_touch(partition: Partition, columns: Sequence[str], recorded: Any) -> ak.Array:
+    """Read ``columns`` of ``partition`` into ``recorded``; touching another reads all the rest.
+
+    A node holding no read column is byte-masked, so slicing rows does not read its mask.
+    """
+    form = _chunk_form(recorded, columns)
+    dtypes = form.expected_from_buffers()
+
+    def buffers(names: Sequence[str]) -> tuple[ak.Array, dict[str, Any]]:
+        read = read_parquet_partition(partition, names)
+        kept = form.select_columns([n.split(".") for n in names])
+        return read, _buffers(_as_form(read.layout, kept), kept, dtypes, {})
+
+    read, container = buffers(columns)
+    rest = [c for c in form.columns() if c not in columns]
+    lock, cached = threading.Lock(), functools.cache(lambda: buffers(rest)[1])
+
+    def the_rest() -> dict[str, Any]:
+        with lock:  # threads touching one chunk read the rest once
+            return cached()
+
+    for key in dtypes.keys() - container.keys():
+        container[key] = lambda k=key: the_rest()[k]
+    layout = ak.from_buffers(form, len(read), container, highlevel=False)
+    return ak.Array(layout, behavior=read.behavior, attrs=read.attrs)
 
 
 def read_parquet_partition(partition: Partition, columns: Sequence[str] | None = None) -> ak.Array:

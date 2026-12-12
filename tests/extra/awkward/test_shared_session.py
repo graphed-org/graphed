@@ -76,5 +76,5 @@ def test_materialize_reads_only_the_columns_its_arrays_use(tmp_path, monkeypatch
     assert reads == [("eta", "pt"), ("eta", "pt")]
 
     reads.clear()
-    assert graphed.materialize(gak.num(events, axis=0)) == 4  # the whole record: every column
-    assert reads == ["all"]
+    assert graphed.materialize(gak.num(events, axis=0)) == 4  # a length reads one leaf
+    assert reads == [("eta",), ("eta",)]
