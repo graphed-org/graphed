@@ -257,6 +257,14 @@ def test_a_file_whose_schema_differs_reads_on_its_own_form(tmp_path: Path, case:
     for path, part in zip(paths, loader.partitions(1), strict=True):
         chunk, eager = loader.read_partition(part, ("y",), None), ak.from_parquet(path)
         assert (str(chunk.x.type), chunk.x.tolist()) == (str(eager.x.type), eager.x.tolist())
+    joined = gshuffle.concat(
+        [loader.read_partition(p, ("y",), None) for p in loader.partitions(1)]
+    )
+    whole = ak.concatenate([ak.from_parquet(path) for path in paths])
+    assert (str(joined.x.type), joined.x.tolist()) == (str(whole.x.type), x)
+    first, second = (loader.read_partition(p, ("y",), None) for p in loader.partitions(1))
+    ak.to_list(second)
+    assert gshuffle.concat([first, second]).x.tolist() == x
 
 
 def test_a_rewritten_file_reads_on_its_new_form(tmp_path: Path) -> None:
@@ -276,3 +284,58 @@ def test_a_later_file_s_extra_field_is_not_in_the_chunk(tmp_path: Path) -> None:
     loader: Any = events.session.sources()[events.node_id]
     chunk = loader.read_partition(loader.partitions(1)[1], ("x",), None)
     assert (chunk.fields, ak.to_list(chunk)) == (["y", "x"], [{"y": 2, "x": 2.0}])
+
+
+def test_materializing_several_files_reads_the_projected_columns_once_per_file(
+    files: list[str], reads: list[tuple[str, ...] | None]
+) -> None:
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    assert graphed.materialize(events.MET_pt).tolist() == whole.MET_pt.tolist()
+    assert reads == [("MET_pt",), ("MET_pt",)]
+    del reads[:]
+    cut = graphed.materialize(events[events.MET_pt > 15])
+    assert cut.tolist() == whole[whole.MET_pt > 15].tolist()
+    assert reads == [None] * len(files)
+
+
+def test_joining_a_read_chunk_leaves_another_s_unread_columns_unread(
+    files: list[str], reads: list[tuple[str, ...] | None]
+) -> None:
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    loader: Any = events.session.sources()[events.node_id]
+    first, second = (loader.read_partition(p, ("MET_pt",), None) for p in loader.partitions(1))
+    ak.to_list(second)
+    del reads[:]
+    joined = gshuffle.concat([first, second])
+    assert reads == []
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    assert ak.to_list(joined) == ak.to_list(whole)
+    assert reads == [("run", "x", "Jet.pt", "Jet.eta", "Jet.tag", "junk")]
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+def test_a_lazy_join_of_partitions_equals_eager(files: list[str], steps: int) -> None:
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    loader: Any = events.session.sources()[events.node_id]
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    parts = loader.partitions(steps)
+    for blocks in ([parts[0]], parts):
+        chunks = [loader.read_partition(p, ("MET_pt",), None) for p in blocks]
+        joined = gshuffle.concat(chunks)
+        want = whole[: len(joined)]
+        assert joined.Jet.tag.tolist() == want.Jet.tag.tolist()
+        assert joined.tolist() == want.tolist()
+
+
+def test_a_joined_column_that_was_read_reads_nothing_when_touched(
+    files: list[str], reads: list[tuple[str, ...] | None]
+) -> None:
+    events = from_parquet("events", files, session=Session(AwkwardBackend()))
+    loader: Any = events.session.sources()[events.node_id]
+    joined = gshuffle.concat(
+        [loader.read_partition(p, ("Jet.pt",), None) for p in loader.partitions(1)]
+    )
+    whole = ak.concatenate([ak.from_parquet(f) for f in files])
+    assert joined.Jet.pt.tolist() == whole.Jet.pt.tolist()
+    assert reads == [("Jet.pt",), ("Jet.pt",)]

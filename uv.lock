@@ -1898,10 +1898,10 @@ preserve = [
 
 [package.metadata]
 requires-dist = [
-    { name = "awkward", marker = "extra == 'all'", specifier = ">=2.6" },
-    { name = "awkward", marker = "extra == 'awkward'", specifier = ">=2.6" },
-    { name = "awkward", marker = "extra == 'dev'", specifier = ">=2.6" },
-    { name = "awkward", marker = "extra == 'preserve'", specifier = ">=2.6" },
+    { name = "awkward", marker = "extra == 'all'", specifier = ">=2.9.1" },
+    { name = "awkward", marker = "extra == 'awkward'", specifier = ">=2.9.1" },
+    { name = "awkward", marker = "extra == 'dev'", specifier = ">=2.9.1" },
+    { name = "awkward", marker = "extra == 'preserve'", specifier = ">=2.9.1" },
     { name = "boost-histogram", marker = "extra == 'dev'", specifier = ">=1.4" },
     { name = "cloudpickle" },
     { name = "cloudpickle", marker = "extra == 'all'" },

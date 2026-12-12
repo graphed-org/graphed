@@ -8,4 +8,4 @@
 * A field after a cut of a ``from_parquet`` source whose files differ in nullability or integer
   width now reads, each chunk typed by its own file; before, it raised ``AppendRowGroups requires
   equal schemas``.
-* graphed now requires ``awkward>=2.8``.
+* graphed now requires ``awkward>=2.9.1``.
